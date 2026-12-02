@@ -1,0 +1,25 @@
+name: Check scripts
+
+# Catches Python mistakes that only show up when a refresh reaches the bad line, such as the shadowed
+# path() in wirp.py that broke Policy pricing from 25 Nov to 2 Dec 2026 (ruff F823). Pyflakes errors only:
+# unused imports and variables (F401, F841) are tidiness, not bugs, so they do not fail the check.
+on:
+  push:
+    paths: ["scripts/**", ".github/workflows/lint.yml"]
+  pull_request:
+    paths: ["scripts/**", ".github/workflows/lint.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check --target-version py312 --select E9,F --ignore F401,F841 --output-format github scripts
