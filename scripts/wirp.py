@@ -344,9 +344,9 @@ def build():
             try:
                 out[code]["dots"] = fed_dots()
             except Exception as e:   # the dot plots are extra: keep the archive if the Fed site fails
-                path = DATA / "history" / "fed_dots.json"
+                dots_path = DATA / "history" / "fed_dots.json"
                 print(f"Fed dot plots: {type(e).__name__}: {e}; keeping the archive")
-                out[code]["dots"] = list(json.loads(path.read_text()).values()) if path.exists() else []
+                out[code]["dots"] = list(json.loads(dots_path.read_text()).values()) if dots_path.exists() else []
         nxt = meetings[0]
         print(f"{code}: {rates[code]['policyLabel']}; next {nxt['date']} {nxt['change']:+.1f}bp; "
               f"{meetings[min(7, len(meetings) - 1)]['date']} cumulative {meetings[min(7, len(meetings) - 1)]['cumulative']:+.1f}bp")
