@@ -435,25 +435,25 @@ def add_asw(code, data, curve_set):
 FIT_TENORS = [2, 5, 10, 30]
 
 
-def fit_history(bonds, yields, taus=None):
-    """The all-bond Svensson curve at 2, 5, 10 and 30 years for every day of the history, fitted as in
+def fit_history(bonds, yields, taus=None, tenors=FIT_TENORS):
+    """The all-bond Svensson curve at `tenors` (default 2, 5, 10 and 30 years) for every day of the history, fitted as in
     analyse(): maturities from that day, bad prints (> 40bp off a first fit) dropped, at least 8 bonds. The decays
     are held at today's (`taus`), so the generic points move with the bonds, not with a re-chosen curve shape."""
     maturity = dict(zip(bonds.id, bonds.maturity))
     ids = [i for i in yields.columns if i in maturity]
     mats = np.array([pd.Timestamp(maturity[i]).value for i in ids], dtype=float)
-    out = {t: [] for t in FIT_TENORS}
+    out = {t: [] for t in tenors}
     for day, row in yields[ids].iterrows():
         t = (mats - day.value) / (365.25 * 864e11)
         y = row.values.astype(float)
         ok = ~np.isnan(y) & (t > 0.25)
-        nodes = [None] * len(FIT_TENORS)
+        nodes = [None] * len(tenors)
         if ok.sum() >= 8:
             fit, _ = curve_fit(t[ok], y[ok], taus)
             keep = ok & (np.abs(y - curve_eval(fit, t)) < 0.4)
             if keep.sum() >= 8:
-                nodes = [round(float(v), 4) for v in curve_eval(curve_fit(t[keep], y[keep], taus)[0], FIT_TENORS)]
-        for k, v in zip(FIT_TENORS, nodes):
+                nodes = [round(float(v), 4) for v in curve_eval(curve_fit(t[keep], y[keep], taus)[0], tenors)]
+        for k, v in zip(tenors, nodes):
             out[k].append(v)
     return out
 

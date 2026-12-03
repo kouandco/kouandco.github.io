@@ -2,6 +2,7 @@ import { $, COLORS, dataTable, el, fmt, footnotes, frame, hashParam, loadJSON, M
 import { Phi, couponsBetween, linear, parseDate, phi, pricer, repoAt, yearsBetween } from "./bond.js";
 import { curveEditor } from "./curve-editor.js";
 import { FUTURES_BY_MARKET, anchorMarket, basisUnit, ctdIndex, curveDynamics, evaluate, marketFutures, oaDV01, prepare, sweep, yieldForRatio } from "./futures.js";
+import { PC_NAMES, PC_SHORT, WINDOWS, loadPCA, pcaWindow, setPcaWindow } from "./pca.js";
 
 // The generic yield each contract's probability analysis is anchored to (fitted-curve point, years): every
 // deliverable moves by its beta to it.
@@ -71,6 +72,33 @@ function start(contracts, markets) {
   }
   let mcode = hashParam("m", "UST", codes);
   let ccode = hashParam("c", null, FUTURES_BY_MARKET[mcode]) ?? defaultContract(mcode);
+  // Scenario driver: the generic yield at the contract's anchor point (one factor, bonds by their beta), or the
+  // market's principal components (up to three factors, bonds by their loadings at their maturity).
+  let driver = hashParam("d", "gen", ["gen", "pc"]);
+  // Chart units for yield moves: bp, or standard deviations of the driver's move to delivery (σ = move / its sd).
+  let units = hashParam("u", "bp", ["bp", "sd"]);
+  const inSd = () => units === "sd";
+  let pcWin = pcaWindow();
+  const pcas = {};             // market|window -> PCA (once loaded)
+  const pcState = {};          // market -> {K, shift[k] bp, drift[k] bp/yr, vol[k] bp/yr, baseVol[k]}
+  // The PCA in use, or null while it loads (the page then shows the generic driver and redraws when it arrives).
+  function pcNow() {
+    if (driver !== "pc") return null;
+    const m = mcode, key = `${m}|${pcWin}`;
+    if (pcas[key]) return pcas[key];
+    if (pcas[key] === undefined) {
+      pcas[key] = null;
+      loadPCA(m, pcWin).then((P) => {
+        pcas[key] = P;
+        const vol = P.volYear.map((v) => Math.round(v));
+        const st = pcState[m];
+        pcState[m] = st ? { ...st, vol: st.vol.map((v, k) => (v === st.baseVol[k] ? vol[k] : v)), baseVol: vol }
+          : { K: 3, shift: [0, 0, 0], drift: [0, 0, 0], vol, baseVol: vol };
+        if (m === mcode && driver === "pc") { renderPC(); recompute(); }
+      }).catch((e) => { console.warn("PCA unavailable", e); pcas[key] = false; if (m === mcode) renderPC(); });
+    }
+    return null;
+  }
   const nodes = {};            // market -> generic curve points {t, base, y, drift, vol}
   const inputs = {};           // contract -> bond id -> {y (before curve shift), beta, cf}
   const ctdRepo = {};          // contract -> CTD repo overrides {sn, box, dlv} (% S/N, to boxing, to delivery; null = GC)
@@ -111,12 +139,14 @@ function start(contracts, markets) {
     el("span", { class: "muted" }, "cheapest-to-deliver probabilities, delivery option value and basis payoff at delivery"));
   const marketTabs = el("div");
   const contractTabs = el("div");
+  const driverTabs = el("div", { class: "row" });
   const tiles = el("div", { class: "tiles" });
   const editorHost = el("div");
   const nodesHost = el("div");
   const spreadsHost = el("div", { class: "row small" });
   const payoff = el("div", { class: "plot" });
   const probs = el("div", { class: "plot", style: { minHeight: "0" } });
+  const ctdMapHost = el("div");      // PC driver: CTD by PC1 and PC2 move
   const switchesHost = el("div", { class: "note" });
   const basketHost = el("div");
   const basketNote = el("div");
@@ -133,16 +163,23 @@ function start(contracts, markets) {
   const sweepDV01 = el("div", { class: "plot" });
   const sweepNote = el("div");
   const repoNotes = el("div");
-  // Results first; the input graphs (repo to delivery, generic curve) at the bottom.
+  const pcHost = el("div");          // PC driver inputs
+  const curvePanel = el("section", { class: "panel" },
+    el("div", { class: "row", style: { justifyContent: "space-between" } },
+      el("h2", {}, "Input: generic curve"),
+      el("button", { class: "btn", onclick: () => { nodes[mcode] = freshNodes(markets[mcode]); refreshCurve(); } }, "Reset curve")),
+    editorHost, nodesHost, spreadsHost);
+  const pcPanel = el("section", { class: "panel" }, pcHost);
+  // Results first; the input graphs (repo to delivery, generic curve or PC factors) at the bottom.
   app.append(
     title,
-    el("div", { class: "row", style: { marginBottom: "8px" } }, marketTabs, contractTabs),
+    el("div", { class: "row", style: { marginBottom: "8px" } }, marketTabs, contractTabs, driverTabs),
     tiles,
     el("section", { class: "panel", style: { marginTop: "10px" } },
       el("h2", {}, "CTD yield at delivery: distribution by CTD"),
       el("div", { class: "grid cols-2", style: { alignItems: "start" } },
         el("div", {}, payoff, switchesHost),
-        el("div", {}, el("h2", {}, "CTD probability"), probs))),
+        el("div", {}, el("h2", {}, "CTD probability"), probs)), ctdMapHost),
     el("section", { class: "panel", style: { marginTop: "10px" } },
       el("h2", {}, "Basis payoff at delivery"), basisCtl,
       el("div", { class: "grid cols-2" }, basisLevel, basisCurve), basisNote),
@@ -159,11 +196,7 @@ function start(contracts, markets) {
         el("h2", {}, "Input: CTD repo to delivery"),
         repoEditorHost, repoControls,
         repoNotes),
-      el("section", { class: "panel" },
-        el("div", { class: "row", style: { justifyContent: "space-between" } },
-          el("h2", {}, "Input: generic curve"),
-          el("button", { class: "btn", onclick: () => { nodes[mcode] = freshNodes(markets[mcode]); refreshCurve(); } }, "Reset curve")),
-        editorHost, nodesHost, spreadsHost)),
+      curvePanel, pcPanel),
     methodNote());
 
   const editor = curveEditor({
@@ -213,19 +246,32 @@ function start(contracts, markets) {
     return linear(ns.map((n) => n.t), ns.map((n) => n.y - n.base));
   };
   const curve = () => curveDynamics(nodes[mcode]);
+  // Today's shift at maturity t (% yield): the generic curve edits, or the PC factor shifts Σ loading × shift.
+  function todayShift() {
+    const P = pcNow();
+    if (!P) return shiftAt();
+    const st = pcState[mcode];
+    return (t) => st.shift.slice(0, st.K).reduce((a, x, k) => a + P.at(k, t) * x, 0) / 100;
+  }
   function options() {
     const { market, contract } = current();
     const settle = parseDate(market.settle);
-    const shift = shiftAt();
+    const shift = todayShift();
+    const P = pcNow();
     const byId = new Map(market.bonds.map((b) => [b.id, b]));
     const ins = {};
     for (const d of contract.basket) {
       if (!byId.has(d.id)) continue;
-      const o = inputs[ccode]?.[d.id] ?? {};
+      const { beta, ...rest } = inputs[ccode]?.[d.id] ?? {};
+      const o = P ? rest : { ...rest, beta };     // PC driver: each bond moves by its loadings, not its beta
+      if (o.beta === undefined) delete o.beta;
       ins[d.id] = { ...o, y: (o.y ?? byId.get(d.id).yield) + shift(yearsBetween(settle, parseDate(d.maturity))) };
     }
-    // Every deliverable moves with the generic yield at the contract's anchor point, by its beta to it.
-    const anchor = { anchorT: anchorT(), betas: betasNow(() => recompute()) ?? {} };
+    // Every deliverable moves with the generic yield at the contract's anchor point, by its beta to it; or with the
+    // market's principal components, by its loadings.
+    const st = P && pcState[mcode];
+    const anchor = P ? { pc: { K: st.K, at: P.at, drift: st.drift, vol: st.vol } }
+      : { anchorT: anchorT(), betas: betasNow(() => recompute()) ?? {} };
     // The CTD (cheapest at GC repo) is financed at its own term repo to delivery; every other bond at GC.
     const gc = prepare(contract, market, { inputs: ins, ...anchor });
     if (!gc.bonds.length) return { inputs: ins, ...anchor };
@@ -365,21 +411,31 @@ function start(contracts, markets) {
       tile("Curve anchor", market.anchor ? `${fmt.s(market.anchor.bondShift(ctd.id, ctd.t) * 100, 1)}bp at the CTD` : "none",
         market.anchor ? `futures + EFP basis VWAP, ${market.anchor.points.length} bonds; closing yields ${market.asOf}` : mcode === "UST" ? "no free CME futures prices: closing yields" : "no EFPs: closing yields"),
       tile("CTD today", ctd.name, `probability ${fmt.pct(res.prob[i0], 0)}`),
-      tile("OA DV01", fmt.n(dv * 1000, 2), `per 100,000 notional; CTD β × DV01 / CF ${fmt.n((ctd.beta * ctd.dv01 / ctd.cf) * 1000, 2)}`),
+      tile("OA DV01", fmt.n(dv * 1000, 2), model.pc
+        ? `per 100,000 notional, per 1bp of PC1; CTD loading × DV01 / CF ${fmt.n((ctd.beta * ctd.dv01 / ctd.cf) * 1000, 2)}`
+        : `per 100,000 notional; CTD β × DV01 / CF ${fmt.n((ctd.beta * ctd.dv01 / ctd.cf) * 1000, 2)}`),
+      ...(model.pc ? [tile("Driver", PC_SHORT.slice(0, model.pc.K).join(" + "), pcSummary())] : []),
     );
     renderRepoBox(model, model.bonds.find((b) => b.id === opts.ctdId)?.name ?? "CTD", draggingRepo);
     renderPayoff(model, res);
+    renderCtdMap(model, res);
     renderBasis(model, res, fut, mkt, unit, market.currency, contract);
     renderBasket(model, res, fut, mkt, unit);
     clearTimeout(sweepTimer);
-    sweepTimer = setTimeout(() => renderSweep(contract, market, opts, cv, model), 250);
+    sweepTimer = setTimeout(() => renderSweep(contract, market, opts, cv, model, (res.sdG ?? res.sd[ctdIndex(model)]) * 100), 250);
   }
 
   // Probability and DV01 across shifts in today's generic yield (redrawn once editing pauses).
   let sweepTimer = null;
   const SHIFTS = Array.from({ length: 51 }, (_, i) => -200 + 10 * i);
-  function renderSweep(contract, market, opts, cv, model) {
-    const grid = sweep(contract, market, opts, cv, SHIFTS);
+  // σ units: shifts of −4 to +4 standard deviations of the driver's move to delivery (sdBp, bp).
+  function renderSweep(contract, market, opts, cv, model, sdBp) {
+    const sdMode = inSd() && sdBp > 0;
+    const shifts = sdMode ? Array.from({ length: 41 }, (_, i) => (-4 + 0.2 * i) * sdBp) : SHIFTS;
+    const xs = sdMode ? shifts.map((x) => x / sdBp) : shifts;
+    const what = model.pc ? "Shift in PC1 today" : "Shift in today's generic yield";
+    const xTitle = sdMode ? `${what} (σ of its move to delivery, ${sdBp.toFixed(0)}bp)` : model.pc ? `${what} (bp at the tenor that moves most)` : `${what} (bp)`;
+    const grid = sweep(contract, market, opts, cv, shifts);
     const per = 1000;   // DV01 per 100,000 notional (values are per 100 face)
     const ccy = market.currency;
     const active = model.bonds.map((b, i) => i).filter((i) => grid.some((g) => g.prob[i] > 0.01));
@@ -389,24 +445,25 @@ function start(contracts, markets) {
     let next = 0;
     const colourFor = (id) => colours.get(id) ?? spare[next++ % Math.max(spare.length, 1)] ?? "#94a3b8";
     plot(sweepProb, active.map((i) => ({
-      type: "scatter", mode: "lines", name: model.bonds[i].name, x: SHIFTS, y: grid.map((g) => g.prob[i] * 100),
+      type: "scatter", mode: "lines", name: model.bonds[i].name, x: xs, y: grid.map((g) => g.prob[i] * 100),
       line: { color: colourFor(model.bonds[i].id), width: 2 }, hovertemplate: `${model.bonds[i].name}: %{y:.0f}%<extra></extra>`,
     })), {
       hovermode: "x unified", shapes: zero, legend: { y: -0.3 }, margin: { b: 80 },
-      xaxis: { title: { text: "Shift in today's generic yield (bp)" } },
+      xaxis: { title: { text: xTitle } },
       yaxis: { title: { text: "CTD probability (%)" }, range: [0, 100] },
     }, 340);
     plot(sweepDV01, [
       { name: "Option-adjusted", y: grid.map((g) => g.oaDV01 * per), color: "#ff9e1b" },
       { name: "CTD β × DV01 / CF", y: grid.map((g) => g.ctdDV01 * per), color: "#5fa8ff" },
-    ].map((t) => ({ type: "scatter", mode: "lines", name: t.name, x: SHIFTS, y: t.y, line: { color: t.color, width: 2 },
+    ].map((t) => ({ type: "scatter", mode: "lines", name: t.name, x: xs, y: t.y, line: { color: t.color, width: 2 },
       hovertemplate: `${t.name}: ${ccy}%{y:.1f}<extra></extra>` })), {
       hovermode: "x unified", shapes: zero, legend: { y: -0.3 }, margin: { b: 80 },
-      xaxis: { title: { text: "Shift in today's generic yield (bp)" } },
+      xaxis: { title: { text: xTitle } },
       yaxis: { title: { text: `DV01 per 100,000 notional (${ccy})` } },
     }, 340);
     sweepNote.replaceChildren(footnotes(
-      "Each point re-solves the model with today's yields shifted (every deliverable by β × shift), keeping your drift, vol and curve edits.",
+      model.pc ? "Each point re-solves the model with today's yields shifted along PC1 (every deliverable by its PC1 loading × shift), keeping your factor drift, vol and shifts."
+        : "Each point re-solves the model with today's yields shifted (every deliverable by β × shift), keeping your drift, vol and curve edits.",
       "When a CTD switch is likely, the futures DV01 departs from the current CTD's DV01 / CF, so a hedge based on the CTD alone over- or under-hedges."));
   }
 
@@ -420,9 +477,14 @@ function start(contracts, markets) {
   function renderPayoff(model, res) {
     const { bonds } = model;
     const c = ctdIndex(model);
-    const gen = `generic ${model.anchorT}Y yield`;
+    const gen = model.pc ? "PC1 (level)" : `generic ${model.anchorT}Y yield`;
     const sdBp = (res.sdG ?? res.sd[c]) * 100;
-    const xOf = (z) => ((res.muG ?? res.mu[c]) + (res.sdG ?? res.sd[c]) * z) * 100;
+    const bpOf = (z) => ((res.muG ?? res.mu[c]) + (res.sdG ?? res.sd[c]) * z) * 100;
+    // x axis: the move in bp, or in σ (move / sd to delivery; the drift shifts the centre)
+    const sdMode = inSd() && sdBp > 0;
+    const xOf = (z) => (sdMode ? bpOf(z) / sdBp : bpOf(z));
+    const unitTxt = sdMode ? "σ" : "bp";
+    const say = (z) => (sdMode ? `${fmt.s(xOf(z), 2)}σ (${fmt.s(bpOf(z), 0)}bp)` : `${fmt.s(bpOf(z), 0)}bp`);
     const colourOf = new Map();
     bonds.map((_, i) => i).filter((i) => res.prob[i] >= 0.0005).sort((a, b) => res.prob[b] - res.prob[a])
       .forEach((i, k) => colourOf.set(i, COLORS[k % COLORS.length]));
@@ -440,25 +502,28 @@ function start(contracts, markets) {
       const first = !shown.has(owner);
       shown.add(owner);
       return {
-        type: "scatter", mode: "lines", x: zs.map(xOf), y: zs.map((z) => phi(z) / sdBp), fill: "tozeroy",
+        type: "scatter", mode: "lines", x: zs.map(xOf), y: zs.map((z) => phi(z) / (sdMode ? 1 : sdBp)), fill: "tozeroy",
         name: `${bonds[owner].name} ${fmt.pct(res.prob[owner], 1)}`, legendgroup: String(owner), showlegend: first,
         line: { color: colour, width: 1.5 }, fillcolor: hexAlpha(colour, 0.35),
-        hovertemplate: `CTD ${bonds[owner].name}<br>${gen} %{x:+.0f}bp<extra></extra>`,
+        hovertemplate: `CTD ${bonds[owner].name}<br>${gen} %{x:+.${sdMode ? 2 : 0}f}${unitTxt}<extra></extra>`,
       };
     });
     plot(payoff, traces, {
-      xaxis: { title: { text: `Change in the ${gen} to delivery, bp` }, zeroline: true },
-      yaxis: { title: { text: "Probability density (per bp)" }, rangemode: "tozero" },
+      xaxis: { title: { text: sdMode ? `Change in the ${gen} to delivery, σ (1σ = ${sdBp.toFixed(0)}bp)` : `Change in the ${gen} to delivery, bp` }, zeroline: true },
+      yaxis: { title: { text: `Probability density (per ${unitTxt})` }, rangemode: "tozero" },
       shapes: cuts.map((s) => ({ type: "line", x0: xOf(s.z), x1: xOf(s.z), yref: "paper", y0: 0, y1: 1,
         line: { color: "#ffd24d", dash: "dot", width: 1 } })),
       legend: { y: -0.3 }, margin: { b: 90 },
     }, 380);
     const near = res.switches.filter((s) => Math.abs(s.z) <= 3);
     switchesHost.replaceChildren(...near.map((s) => el("div", {},
-      `CTD switches ${bonds[s.from].name} → ${bonds[s.to].name} at ${fmt.s(xOf(s.z), 0)}bp in the ${gen} (z = ${fmt.s(s.z, 2)}, `,
+      `CTD switches ${bonds[s.from].name} → ${bonds[s.to].name} at ${say(s.z)} in the ${gen} (z = ${fmt.s(s.z, 2)} from the drift path, `,
       `${fmt.pct(s.z > 0 ? 1 - Phi(s.z) : Phi(s.z), 1)} chance of moving beyond it).`)),
       near.length ? "" : el("div", {}, `No CTD switch within ±3 standard deviations of the ${gen} at delivery.`),
-      el("div", {}, `${gen[0].toUpperCase()}${gen.slice(1)}: mean ${fmt.s(xOf(0), 0)}bp (drift), standard deviation ${sdBp.toFixed(0)}bp to delivery; each deliverable moves by its β × that.`));
+      model.pc
+        ? el("div", {}, `PC1 (level): mean ${fmt.s(bpOf(0), 0)}bp (drift), standard deviation ${sdBp.toFixed(0)}bp to delivery, in bp at the tenor that moves most; each deliverable moves by its loadings. `
+          + (model.pc.K > 1 ? `The chart runs along PC1 with ${PC_SHORT.slice(1, model.pc.K).join(" and ")} on their expected path; the probabilities integrate all ${model.pc.K} factors, so a bond can be CTD through slope or curvature moves the chart does not show (see the map below).` : ""))
+        : el("div", {}, `${gen[0].toUpperCase()}${gen.slice(1)}: mean ${fmt.s(bpOf(0), 0)}bp (drift), standard deviation ${sdBp.toFixed(0)}bp to delivery; each deliverable moves by its β × that.`));
     const ranked = bonds.map((b, i) => ({ b, i, p: res.prob[i] })).filter((x) => x.p >= 0.0005).sort((a, b) => a.p - b.p);
     plot(probs, [{ type: "bar", orientation: "h", x: ranked.map((r) => 100 * r.p), y: ranked.map((r) => r.b.name),
       marker: { color: ranked.map((r) => colourOf.get(r.i)) }, text: ranked.map((r) => `${(100 * r.p).toFixed(1)}%`), textposition: "outside",
@@ -506,15 +571,16 @@ function start(contracts, markets) {
     const yTitle = pnlView ? `${sgn > 0 ? "Long" : "Short"} basis P&L to delivery, incl. carry and repo (${unit.label} per 100)`
       : `${sgn > 0 ? "Long" : "Short"} basis value at delivery (${unit.label} per 100)`;
     // Lines for every shown bond over a grid of moves, with dotted lines where the CTD switches.
-    const draw = (node, grid, movesOf, xTitle, extra = []) => {
+    // grid in bp; the x axis shows grid / scale (scale = 1 for bp, the move's sd for σ).
+    const draw = (node, grid, movesOf, xTitle, extra = [], scale = 1) => {
       const pts = grid.map((x) => pnlAt(movesOf(x)));
       const cuts = [];
       for (let k = 1; k < grid.length; k++) if (pts[k].ctd !== pts[k - 1].ctd) {
-        const x = (grid[k] + grid[k - 1]) / 2;
+        const x = (grid[k] + grid[k - 1]) / 2 / scale;
         cuts.push({ type: "line", x0: x, x1: x, yref: "paper", y0: 0, y1: 1, line: { color: "#ffd24d", dash: "dot", width: 1 } });
       }
       plot(node, [...extra, ...shown.map((i, k) => ({
-        type: "scatter", mode: "lines", name: bonds[i].name, x: grid, y: pts.map((p) => p.at(i)),
+        type: "scatter", mode: "lines", name: bonds[i].name, x: grid.map((x) => x / scale), y: pts.map((p) => p.at(i)),
         line: { color: colourFor(i, k), width: i === j ? 3 : 1.5, dash: i === j ? "solid" : "dot" },
         hovertemplate: `${bonds[i].name}: %{y:.1f}${unit.label}<extra></extra>`,
       }))], {
@@ -526,15 +592,25 @@ function start(contracts, markets) {
     // 1) Generic yield: every deliverable moves by β × the shift; grey = the model's distribution of that shift.
     const sdG = (res.sdG ?? (bonds[c].beta ? res.sd[c] / bonds[c].beta : res.sd[c])) * 100;         // bp
     const gridL = Array.from({ length: 141 }, (_, k) => -3.5 * sdG + (7 * sdG * k) / 140);
-    draw(basisLevel, gridL, (x) => bonds.map((bd) => bd.beta * x), `Move in the generic ${model.anchorT}Y yield to delivery (from its drift path), bp`,
-      [{ type: "scatter", mode: "lines", name: "Density", x: gridL, y: gridL.map((x) => phi(x / sdG) / sdG), yaxis: "y2", fill: "tozeroy",
-        line: { color: "rgba(140,140,140,0.5)", width: 1 }, fillcolor: "rgba(140,140,140,0.12)", hoverinfo: "skip", showlegend: false }]);
+    const lvlSd = inSd() && sdG > 0, sdL = lvlSd ? sdG : 1;
+    const levelWhat = model.pc ? "Move in PC1 to delivery (from its drift path)" : `Move in the generic ${model.anchorT}Y yield to delivery (from its drift path)`;
+    draw(basisLevel, gridL, (x) => bonds.map((bd) => bd.beta * x), lvlSd ? `${levelWhat}, σ (1σ = ${sdG.toFixed(0)}bp)` : `${levelWhat}, bp`,
+      [{ type: "scatter", mode: "lines", name: "Density", x: gridL.map((x) => x / sdL), y: gridL.map((x) => phi(x / sdG) / sdG), yaxis: "y2", fill: "tozeroy",
+        line: { color: "rgba(140,140,140,0.5)", width: 1 }, fillcolor: "rgba(140,140,140,0.12)", hoverinfo: "skip", showlegend: false }], sdL);
     // 2) Curve: a steepening pivoting on the CTD; x = change in the yield spread between the shortest and the
     // longest deliverable (bond i moves x × (t_i − t_CTD) / (t_max − t_min)), the level at its expected path.
     const ts = bonds.map((bd) => bd.t), span = Math.max(...ts) - Math.min(...ts) || 1;
     const gridC = Array.from({ length: 121 }, (_, k) => -60 + k);
-    draw(basisCurve, gridC, (x) => bonds.map((bd) => (x * (bd.t - bonds[c].t)) / span),
-      `Steepening of the deliverables' curve (longest − shortest), bp; pivot ${bonds[c].name}`);
+    // σ of the longest − shortest deliverable spread to delivery: only the PC model with PC2 or PC3 gives it one (the
+    // one-factor model moves it only through the β differences), so the generic driver keeps bp here.
+    const iLo = ts.indexOf(Math.min(...ts)), iHi = ts.indexOf(Math.max(...ts));
+    const sdSpread = model.pc && model.pc.K > 1
+      ? Math.sqrt(res.factorSd.reduce((a, s, k) => a + ((bonds[iHi].load[k] - bonds[iLo].load[k]) * s) ** 2, 0)) * 100 : null;
+    const crvSd = inSd() && sdSpread > 0, sdC = crvSd ? sdSpread : 1;
+    draw(basisCurve, crvSd ? gridC.map((x) => (x / 60) * 3.5 * sdSpread) : gridC, (x) => bonds.map((bd) => (x * (bd.t - bonds[c].t)) / span),
+      crvSd ? `Steepening of the deliverables' curve (longest − shortest), σ (1σ = ${sdSpread.toFixed(1)}bp); pivot ${bonds[c].name}`
+        : `Steepening of the deliverables' curve (longest − shortest), bp; pivot ${bonds[c].name}${inSd() ? " (bp: the one-factor model gives this spread no distribution)" : ""}`,
+      [], sdC);
     const b = bonds[j];
     const legNet = zs.map((_, k) => net(j, k) * m);
     // Expected P&L = CF × (F0 − fair futures), since E[min P/CF] is the fair price.
@@ -567,7 +643,8 @@ function start(contracts, markets) {
         "Value at delivery: CF × (P/CF − lowest P/CF), the basis then; zero while the bond is CTD, positive once another bond is cheapest.",
         "P&L incl. carry & repo: value at delivery − today's net basis. The bond earns its coupon and is financed at its repo until delivery (net basis = gross basis − carry).",
         "Futures hedge = CF per 100 of bond, held to delivery with no re-hedging.",
-        "Left: P&L against a parallel move in the generic yield (each deliverable by β × the move); grey = its distribution to delivery. "
+        (model.pc ? "Left: P&L against a move in PC1 (each deliverable by its PC1 loading × the move); grey = its distribution to delivery. "
+          : "Left: P&L against a parallel move in the generic yield (each deliverable by β × the move); grey = its distribution to delivery. ")
           + "Right: against a steepening pivoting on the CTD, with the level at its expected path.",
         "Yellow lines: CTD switch points. Drift, vol, repo and curve edits apply. Expected P&L and range above use the model's distribution of the CTD yield."));
   }
@@ -582,7 +659,10 @@ function start(contracts, markets) {
       title: "Closing yield before the futures anchor" },
     { key: "y", label: "Yield", unit: "%", title: "Anchored to the futures and EFP basis; edit to override",
       edit: { get: (r) => r.y.toFixed(4), set: (r, v) => setInput(r.id, { y: clampYield(v, r.y) - r.shift }), changed: (r) => inputs[ccode]?.[r.id]?.y != null } },
-    { key: "beta", label: "β to generic", edit: { get: (r) => r.beta.toFixed(2), set: (r, v) => setInput(r.id, { beta: +v }), changed: (r) => inputs[ccode]?.[r.id]?.beta != null } },
+    { key: "beta", label: "β to generic", hide: () => !!last?.model.pc,
+      edit: { get: (r) => r.beta.toFixed(2), set: (r, v) => setInput(r.id, { beta: +v }), changed: (r) => inputs[ccode]?.[r.id]?.beta != null } },
+    { key: "load", label: "PC loadings", hide: () => !last?.model.pc, fmt: (r) => r.load.map((x) => fmt.s(x, 2)).join(" / "), value: (r) => r.load[0],
+      title: "The bond's loading on each factor at its maturity (PC1 / PC2 / PC3): its yield moves by Σ loading × factor move" },
     { key: "cf", label: "CF", edit: { get: (r) => r.cf.toFixed(4), set: (r, v) => setInput(r.id, { cf: +v }), changed: (r) => inputs[ccode]?.[r.id]?.cf != null } },
     { key: "fy", label: "Fwd yield", unit: "%", fmt: (r) => r.fwdYield.toFixed(3), value: (r) => r.fwdYield },
     { key: "ratio", label: "P/CF at delivery", edit: { get: (r) => r.ratio0.toFixed(4), set: (r, v) => {
@@ -607,7 +687,7 @@ function start(contracts, markets) {
   basketHost.append(basketTable.node);
 
   function renderBasket(model, res, fut, mkt, unit) {
-    const shift = shiftAt();
+    const shift = todayShift();
     const c = ctdIndex(model);
     basketTable.node.classList.toggle("tall", model.bonds.length > 15);
     const extra = new Set((added[ccode] ?? []).map((a) => a.id));
@@ -645,7 +725,8 @@ function start(contracts, markets) {
       `Carry = clean − forward clean price at delivery: the CTD at its own repo (set below), the others at GC ${model.repo.toFixed(3)}%. Net basis = gross − carry.`,
       `IRR (implied repo rate): buy the bond today, deliver it at futures × CF + accrued (futures ${mkt ? "market" : "model fair"} price), coupons in between reinvested; act/360. `
         + "The highest IRR (green) is the cheapest to deliver; compare it with the bond's repo.",
-      "◆ = CTD at forward prices. Edited inputs are highlighted; P/CF edits solve for the yield."));
+      "◆ = CTD at forward prices. Edited inputs are highlighted; P/CF edits solve for the yield.",
+      model.pc ? "PC driver: β to generic is replaced by each bond's PC loadings (β edits are kept for the generic driver)." : null));
     renderAnchor(market, unit);
   }
 
@@ -666,6 +747,127 @@ function start(contracts, markets) {
       footnotes(
         "Implied yield: the yield, at the market's settlement, of clean price = futures VWAP × CF + EFP gross basis VWAP.",
         `Interpolation points (lot-weighted per contract): ${a.perContract.map((p) => `${p.contract} ${p.t.toFixed(1)}y ${fmt.s(p.shift * 100, 1)}bp`).join(", ")}; flat beyond.`)));
+  }
+
+  // ---- PC driver
+
+  function pcSummary() {
+    const P = pcNow();
+    if (!P) return "";
+    const K = pcState[mcode].K;
+    return `${WINDOWS.find((w) => w.code === pcWin)?.label} PCA (${P.days} days): ${P.explained.slice(0, K).map((x) => `${(100 * x).toFixed(1)}%`).join(" / ")} of the variance`;
+  }
+
+  // Cheapest bond across PC1 and PC2 moves to delivery (PC3 on its expected path), with the 1 and 2 sd ellipses.
+  function renderCtdMap(model, res) {
+    if (!model.pc || model.pc.K < 2 || !res.ctdAt) { ctdMapHost.replaceChildren(); return; }
+    const { bonds } = model;
+    const node = el("div", { class: "plot" });
+    ctdMapHost.replaceChildren(el("h2", { style: { marginTop: "10px" } }, "CTD by PC1 and PC2 move to delivery"), node,
+      footnotes(`Cheapest to deliver for each move in PC1 (level) and PC2 (slope) to delivery${model.pc.K > 2 ? ", PC3 on its expected path" : ""}. `
+        + "Rings: 1 and 2 standard deviations of the two factors (independent). Colours as above; grey = a bond with under 0.05% probability.",
+      "A boundary that runs across the PC2 axis means the CTD switches on a curve move alone, which a level-only model misses."));
+    const Z = 3, N = 61, zs = Array.from({ length: N }, (_, k) => -Z + (2 * Z * k) / (N - 1));
+    const [m1, m2] = res.factorMean, [s1, s2] = res.factorSd;
+    // bp, or σ of each factor's move to delivery (the drift shifts the centre)
+    const sdMode = inSd();
+    const fx = (z) => (sdMode ? m1 / s1 + z : (m1 + s1 * z) * 100), fy = (z) => (sdMode ? m2 / s2 + z : (m2 + s2 * z) * 100);
+    const xs = zs.map(fx), ys = zs.map(fy);
+    const owner = zs.map((z2) => zs.map((z1) => res.ctdAt([z1, z2, 0])));
+    const nb = bonds.length;
+    const colourOfIdx = (i) => colours.get(bonds[i].id) ?? "#3a3a3a";
+    const scale = bonds.flatMap((_, i) => [[i / nb, colourOfIdx(i)], [(i + 1) / nb, colourOfIdx(i)]]);
+    const ring = (r) => {
+      const a = Array.from({ length: 73 }, (_, k) => (2 * Math.PI * k) / 72);
+      return { type: "scatter", mode: "lines", x: a.map((t) => fx(r * Math.cos(t))), y: a.map((t) => fy(r * Math.sin(t))),
+        line: { color: "#e9e9e9", width: 1, dash: r === 1 ? "solid" : "dot" }, hoverinfo: "skip", showlegend: false };
+    };
+    plot(node, [{
+      type: "heatmap", x: xs, y: ys, z: owner.map((row) => row.map((i) => i + 0.5)), zmin: 0, zmax: nb, colorscale: scale, showscale: false, opacity: 0.75,
+      text: owner.map((row) => row.map((i) => bonds[i].name)),
+      hovertemplate: sdMode ? "PC1 %{x:+.2f}σ, PC2 %{y:+.2f}σ<br>CTD %{text}<extra></extra>" : "PC1 %{x:+.0f}bp, PC2 %{y:+.0f}bp<br>CTD %{text}<extra></extra>",
+    }, ring(1), ring(2)], {
+      xaxis: { title: { text: sdMode ? `PC1 (level) move to delivery, σ (1σ = ${(s1 * 100).toFixed(0)}bp)` : "PC1 (level) move to delivery, bp" } },
+      yaxis: { title: { text: sdMode ? `PC2 (slope) move to delivery, σ (1σ = ${(s2 * 100).toFixed(0)}bp)` : "PC2 (slope) move to delivery, bp" } },
+    }, 380);
+  }
+
+  function renderPC() {
+    if (driver !== "pc") return;
+    const P = pcNow();
+    const head = el("div", { class: "row", style: { justifyContent: "space-between" } },
+      el("h2", {}, "Input: PC factors"),
+      el("div", { class: "row" },
+        el("span", { class: "amber" }, "Window"),
+        segmented(WINDOWS, pcWin, (w) => { pcWin = w; setPcaWindow(w); renderPC(); recompute(); }),
+        P ? el("span", { class: "amber" }, "Factors") : null,
+        P ? segmented([1, 2, 3].map((k) => ({ code: String(k), label: PC_SHORT.slice(0, k).join("+") })), String(pcState[mcode].K),
+          (k) => { pcState[mcode].K = +k; renderPC(); recompute(); }) : null,
+        P ? el("button", { class: "btn", onclick: () => {
+          const st = pcState[mcode];
+          pcState[mcode] = { ...st, shift: [0, 0, 0], drift: [0, 0, 0], vol: [...st.baseVol] };
+          renderPC(); recompute();
+        } }, "Reset factors") : null));
+    if (!P) {
+      const failed = pcas[`${mcode}|${pcWin}`] === false;
+      pcHost.replaceChildren(head, el("p", { class: failed ? "down" : "muted" }, failed ? "PCA data unavailable: showing the generic driver." : "Loading the PCA…"));
+      return;
+    }
+    const st = pcState[mcode];
+    const num = (k, key, step, title) => {
+      const i = el("input", { type: "number", step, value: st[key][k], title, "aria-label": `${PC_NAMES[k]} ${key}`,
+        class: st[key][k] !== (key === "vol" ? st.baseVol[k] : 0) ? "changed" : null, disabled: k >= st.K || null });
+      i.addEventListener("change", () => { st[key][k] = key === "vol" ? Math.max(+i.value || 0, 0) : +i.value || 0; renderPC(); recompute(); });
+      return el("td", { class: "edit" }, i);
+    };
+    const table = el("div", { class: "table-wrap" }, el("table", { class: "compact" },
+      el("thead", {}, el("tr", {}, ["Factor", "Explained", "Hist. vol", "Shift today", "Drift", "Vol"].map((h, i) => el("th", { class: i ? "" : "l" }, h,
+        el("span", { class: "unit" }, ["", " %", " bp/yr", " bp", " bp/yr", " bp/yr"][i]))))),
+      el("tbody", {}, PC_NAMES.map((name, k) => el("tr", { style: k >= st.K ? { opacity: 0.4 } : null },
+        el("td", { class: "l" }, name), el("td", {}, (100 * P.explained[k]).toFixed(1)), el("td", {}, P.volYear[k].toFixed(0)),
+        num(k, "shift", 1, "Move today's yields by this many bp of the factor (bp at the tenor that moves most)"),
+        num(k, "drift", 5, "Expected move per year to delivery"),
+        num(k, "vol", 1, "Normal volatility per year; defaults to the window's realised vol")))),
+      el("tr", { class: "muted" }, el("td", { class: "l" }, `Total ${PC_SHORT.slice(0, st.K).join("+")}`),
+        el("td", {}, (100 * P.cumulative[st.K - 1]).toFixed(1)), el("td", { colspan: 4 }, ""))));
+    const chart = el("div", { class: "plot" });
+    const ts = Array.from({ length: 121 }, (_, k) => 0.25 + (29.75 * k) / 120);
+    const shift = ts.map((t) => st.shift.slice(0, st.K).reduce((a, x, k) => a + P.at(k, t) * x, 0));
+    const pcColours = ["#ff9e1b", "#5fa8ff", "#3ddc84"];
+    pcHost.replaceChildren(head, table, chart, footnotes(
+      `${markets[mcode].name}: PCA of daily changes in the fitted government curve at ${P.tenors.join(", ")}Y over ${P.from} – ${P.to} (PCA page).`,
+      "Each loading is scaled to 1 at the tenor that moves most, so a factor's shift, drift and vol are in bp at that tenor. Loadings between tenors are linear, flat beyond.",
+      "Each deliverable's yield to delivery moves by Σ its loading at its maturity × the factor's move (drift × T + vol × √T × z, independent normal z). The generic-curve inputs are not used with this driver.",
+      "Shift today moves today's yields (and so the forward yields) by Σ loading × shift; the CTD repo above still applies."));
+    plot(chart, [
+      ...P.loadings.slice(0, 3).map((_, k) => ({ type: "scatter", mode: "lines", name: PC_NAMES[k], x: ts, y: ts.map((t) => P.at(k, t)),
+        line: { color: pcColours[k], width: k < st.K ? 2 : 1, dash: k < st.K ? "solid" : "dot" }, opacity: k < st.K ? 1 : 0.4,
+        hovertemplate: `${PC_SHORT[k]} %{y:.2f} at %{x:.1f}y<extra></extra>` })),
+      ...(shift.some((x) => Math.abs(x) > 1e-9) ? [{ type: "scatter", mode: "lines", name: "Today's shift (bp, right)", x: ts, y: shift, yaxis: "y2",
+        line: { color: "#e9e9e9", dash: "dash", width: 1.5 }, hovertemplate: "shift %{y:+.1f}bp at %{x:.1f}y<extra></extra>" }] : []),
+    ], {
+      hovermode: "x unified", xaxis: { title: { text: "Maturity (years)" } }, yaxis: { title: { text: "Loading" }, zeroline: true },
+      yaxis2: { overlaying: "y", side: "right", showgrid: false, title: { text: "Shift (bp)" } }, legend: { y: -0.25 }, margin: { b: 70, r: 50 },
+    }, 300);
+  }
+
+  function applyDriver() {
+    curvePanel.style.display = driver === "pc" ? "none" : "";
+    pcPanel.style.display = driver === "pc" ? "" : "none";
+    driverTabs.replaceChildren(el("span", { class: "amber" }, "Scenario driver"),
+      segmented([{ code: "gen", label: "Generic yield (β)" }, { code: "pc", label: "PC factors" }], driver, (v) => {
+        driver = v;
+        setHash({ d: driver });
+        applyDriver();
+        recompute();
+      }),
+      el("span", { class: "amber", style: { marginLeft: "12px" } }, "Chart units"),
+      segmented([{ code: "bp", label: "bp" }, { code: "sd", label: "σ" }], units, (v) => {
+        units = v;
+        setHash({ u: units });
+        recompute();
+      }));
+    renderPC();
   }
 
   // ---- adding bonds to the basket
@@ -726,6 +928,7 @@ function start(contracts, markets) {
     renderContracts();
     renderNodes();
     renderAddForm();
+    renderPC();
     editor.update(points(), background());
     recompute();
   }
@@ -739,7 +942,8 @@ function start(contracts, markets) {
     }));
   }
   marketTabs.append(segmented(MARKETS, mcode, selectMarket));
-  setHash({ m: mcode, c: ccode });
+  setHash({ m: mcode, c: ccode, d: driver, u: units });
+  applyDriver();
   renderContracts();
   renderNodes();
   renderAddForm();
@@ -791,5 +995,9 @@ function methodNote() {
         + "Those bonds take the implied yield; other bonds and the generic curve points move by the lot-weighted shift of each contract, interpolated by maturity and flat beyond. "
         + "Gross basis is then the EURX VWAP for traded bonds, and net basis = gross basis − carry is the output. The Bond Monitor uses the same net basis."),
       el("li", {}, "Basis payoff: P&L to delivery of long bond (financed at its repo) and short CF futures per 100 nominal, at today's market futures price (model fair price when there is none). At delivery the futures equals the lowest P/CF, so the position is worth CF × (P/CF − min P/CF) and costs today's net basis. Expected P&L = CF × (futures − fair futures), so a futures trading rich to fair makes the long basis cheap."),
-      el("li", {}, "β to generic: regression of each bond's daily yield change on the generic (fitted-curve) yield's change at the anchor point over the last 3 months, clipped to 0.3–2; editable per bond.")));
+      el("li", {}, "β to generic: regression of each bond's daily yield change on the generic (fitted-curve) yield's change at the anchor point over the last 3 months, clipped to 0.3–2; editable per bond."),
+      el("li", {}, "PC factors driver: instead of one generic yield, up to three principal components of the market's curve (level, slope, curvature; PCA page) drive the deliverables. "
+        + "Each bond's yield at delivery = its forward yield + Σ its loading at its maturity × the factor's move (drift × T + vol × √T × z, the factors independent). "
+        + "Along PC1 the CTD switch points are solved exactly as in the one-factor model; PC2 and PC3 are integrated by 12-point Gauss–Hermite quadrature, so the probabilities and the fair price include CTD switches caused by curve moves. "
+        + "Shifts and DV01s on the page are then per 1bp of PC1 (at the tenor that moves most).")));
 }

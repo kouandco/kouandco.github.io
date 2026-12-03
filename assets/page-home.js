@@ -4,7 +4,7 @@ frame("HOME");
 const app = $("#app");
 
 const BLURB = {
-  CTD: "Cheapest-to-deliver probabilities, fair futures price and fair net basis for UST, Bund, OAT and BTP futures. Drag the generic curve, set drift and vol per point, edit the basket.",
+  CTD: "Cheapest-to-deliver probabilities, fair futures price and fair net basis for UST, Bund, OAT and BTP futures. Drag the generic curve, set drift and vol per point, or drive the scenarios with the curve's PC factors; edit the basket.",
   BMNT: "Every nominal UST, Bund, OAT and BTP: realised vol, 3-month carry and roll down, editable repo, futures fly hedge and hedged return on book and on capital.",
   EURX: "Trade-by-trade EFP gross basis and EFS invoice spreads in Eurex Schatz, Bobl, Bund, Buxl, OAT and BTP futures, with daily VWAP.",
   DTCC: "Every USD SOFR, EUR 6M Euribor and €STR, and GBP SONIA swap reported to the DTCC repository, archived daily: key-rate tenors, flow by tenor, venue and hour, "
@@ -13,11 +13,12 @@ const BLURB = {
     + "in contracts, DV01 or 10-year equivalents, across the curve.",
   FIHG: "Hedge a bond position by DV01 with futures or bonds, single or fly: lots or nominal per leg and the residual risk.",
   GP: "History of any bond's yield, price or asset swap spread, generic yields, swap rates, Eurex futures, basis and invoice spreads. Build spreads and flies, chart them and regress one on another.",
+  PCA: "Principal components of the UST, Bund, OAT and BTP curves: level, slope and curvature loadings, explained variance, factor history and the tenors rich or cheap to the factors.",
   WIRP: "Fed, ECB and BoE moves priced meeting by meeting by the OIS curves: implied policy rate, bp and probability of a 25bp move.",
   TEST: "Backtest a trade of up to five legs (bonds, ASW, futures, swaps) from a start date: sized by notional or DV01, with repo and haircuts, "
     + "entry, target, stop and holding period. Cash P&L, return on capital and on balance sheet.",
   BLOT: "Risk of a portfolio of bonds, ASW, futures and swaps by point: government curve, swap curve, ASW and futures basis, each moved 1bp "
-    + "with everything else unchanged.",
+    + "with everything else unchanged, or on the curve's PC factors with a 1-day 1σ.",
   IRS: "Price a USD or EUR swap: notional, fixed rate, spread, conventions and dates in, NPV out (or NPV in, rate out). Drag the swap curve to reprice.",
 };
 

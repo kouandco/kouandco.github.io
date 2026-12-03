@@ -26,7 +26,9 @@ export const basisUnit = (market) => (market === "UST" ? { mult: 32, label: "/32
 // (the CTD's special or boxed rate).
 // anchorT: maturity (years) of the generic yield that drives every deliverable (betas = each bond's beta to it);
 // without it, each bond moves with the curve's drift and vol at its own maturity.
-export function prepare(contract, market, { inputs = {}, repo, repoById = {}, anchorT = null, betas = {} } = {}) {
+// pc: principal-component driver instead {at(k, t) loading, drift[k], vol[k] (bp/yr), K}: each deliverable moves by
+// its loadings at its maturity; beta is then the PC1 loading (so shifts and DV01s are per 1bp of PC1).
+export function prepare(contract, market, { inputs = {}, repo, repoById = {}, anchorT = null, betas = {}, pc = null } = {}) {
   const settle = parseDate(market.settle);
   const delivery = parseDate(contract.delivery);
   const T = Math.max(yearsBetween(settle, delivery), 0);
@@ -46,14 +48,16 @@ export function prepare(contract, market, { inputs = {}, repo, repoById = {}, an
     // Repo cost to delivery (price per 100): the forward price at the repo rate minus the one with no financing.
     // carry = clean − forward clean = coupon income − repo cost.
     const repoCost = fwdClean - forwardPrice(bond, clean, settle, delivery, 0);
+    const t = yearsBetween(settle, bond.maturity);
+    const load = pc ? Array.from({ length: pc.K }, (_, k) => pc.at(k, t)) : null;
     return {
-      id: d.id, name: mb.name, coupon: d.coupon, maturity: d.maturity, t: yearsBetween(settle, bond.maturity),
-      y, beta: o.beta ?? betas[d.id] ?? mb.beta ?? 1, cf, clean, dv01: spot.dv01(y), repo: repoRate,
+      id: d.id, name: mb.name, coupon: d.coupon, maturity: d.maturity, t,
+      y, beta: pc ? load[0] : o.beta ?? betas[d.id] ?? mb.beta ?? 1, load, cf, clean, dv01: spot.dv01(y), repo: repoRate,
       fwdClean, fwdYield: yieldFromPrice(atDelivery.price, fwdClean), price: atDelivery.price,
       ratio0: fwdClean / cf, carry: clean - fwdClean, repoCost,
     };
   });
-  return { T, repo: r, settle, delivery, bonds, anchorT };
+  return { T, repo: r, settle, delivery, bonds, anchorT: pc ? null : anchorT, pc };
 }
 
 // Set a bond's yield so that its forward P/CF equals `target`.
@@ -69,10 +73,11 @@ export function yieldForRatio(model, market, id, target) {
 const Z_MAX = 5;
 const STEP = 0.02;
 
-// curve: {drift(t) bp/yr, vol(t) bp/yr}.
+// curve: {drift(t) bp/yr, vol(t) bp/yr}. A model prepared with a PC driver is evaluated on its factors instead.
 export function evaluate(model, curve) {
   const { bonds, T } = model;
   if (!bonds.length) return null;
+  if (model.pc) return evaluatePC(model);
   const sq = Math.sqrt(T);
   // One factor: the generic yield at the anchor maturity, z its standardised move to delivery; each deliverable
   // moves by beta × that move (drift and vol read at the anchor). Without an anchor, at each bond's own maturity.
@@ -136,6 +141,121 @@ export function evaluate(model, curve) {
   };
 }
 
+// ---------------------------------------------------------------- PC-factor model
+//
+// Y_i = fwd_i + Σ_k L_k(t_i) · (drift_k · T + vol_k · √T · z_k),  z_k independent N(0, 1),  k = 1..K (K ≤ 3).
+// The factors are uncorrelated by construction of the PCA, so they are drawn independently. Conditional on the
+// other factors, the cheapest bond along PC1 is found exactly as in the one-factor model (switch points solved,
+// probabilities from the normal CDF); PC2 and PC3 are integrated by 12-point Gauss–Hermite quadrature. Prices are
+// read off a fine per-bond table of price against yield. The 1-D outputs (switches, envelope, ratio) are along
+// PC1 with PC2 and PC3 at their expected path, for the charts; probabilities and the fair price use every factor.
+
+// Probabilists' Gauss–Hermite: E[f(z)] ≈ Σ w f(x) for z ~ N(0, 1).
+const GH_X = [-5.500901704468, -4.271825847932, -3.223709828770, -2.259464451001, -1.340375197152, -0.444403001944,
+  0.444403001944, 1.340375197152, 2.259464451001, 3.223709828770, 4.271825847932, 5.500901704468];
+const GH_W = [1.499927167637e-07, 4.837184922591e-05, 2.203380687533e-03, 2.911668791236e-02, 1.469670480453e-01, 3.216643615128e-01,
+  3.216643615128e-01, 1.469670480453e-01, 2.911668791236e-02, 2.203380687533e-03, 4.837184922591e-05, 1.499927167637e-07];
+// 8 points and a coarser PC1 grid for the sensitivity sweep (pc.fast), which re-solves the model ~150 times.
+const GH8_X = [-4.144547186126, -2.802485861288, -1.636519042435, -0.539079811351, 0.539079811351, 1.636519042435, 2.802485861288, 4.144547186126];
+const GH8_W = [1.126145383754e-04, 9.635220120788e-03, 1.172399076618e-01, 3.730122576791e-01, 3.730122576791e-01, 1.172399076618e-01, 9.635220120788e-03, 1.126145383754e-04];
+
+// Cheapest bond along z in [−Z_MAX, Z_MAX] for ratio f(i, z): envelope on a grid, switch points by bisection,
+// CTD probabilities as normal CDF differences and E[min] by Simpson's rule.
+function line1D(nb, f, step) {
+  const n = Math.round((2 * Z_MAX) / step);
+  const zs = [], ctd = [], env = [];
+  for (let k = 0; k <= n; k++) {
+    const z = -Z_MAX + k * step;
+    let best = 0, v = Infinity;
+    for (let i = 0; i < nb; i++) { const r = f(i, z); if (r < v) { v = r; best = i; } }
+    zs.push(z); ctd.push(best); env.push(v);
+  }
+  const switches = [];
+  for (let k = 1; k <= n; k++) {
+    if (ctd[k] === ctd[k - 1]) continue;
+    const a = ctd[k - 1], b = ctd[k];
+    let lo = zs[k - 1], hi = zs[k];
+    for (let it = 0; it < 40; it++) {
+      const mid = (lo + hi) / 2;
+      if (f(a, mid) <= f(b, mid)) lo = mid; else hi = mid;
+    }
+    switches.push({ z: (lo + hi) / 2, from: a, to: b });
+  }
+  const prob = new Array(nb).fill(0);
+  let left = -Infinity, current = ctd[0];
+  for (const s of switches) { prob[current] += Phi(s.z) - Phi(left); left = s.z; current = s.to; }
+  prob[current] += 1 - Phi(left);
+  let mean = 0;
+  for (let k = 0; k <= n; k++) mean += (k === 0 || k === n ? 1 : k % 2 ? 4 : 2) * env[k] * phi(zs[k]);
+  return { zs, ctd, env, switches, prob, mean: (mean * step) / 3 };
+}
+
+// Price as a function of yield on a fine table over ±10 sd (linear between nodes; the exact pricer outside).
+function priceTable(b, centre, sd) {
+  const lo = centre - 10 * sd - 0.02, hi = centre + 10 * sd + 0.02, N = 400, h = (hi - lo) / N;   // linear error ~1e-5 of price
+  const p = Float64Array.from({ length: N + 1 }, (_, k) => b.price(lo + k * h));
+  return (y) => {
+    const x = (y - lo) / h;
+    if (x < 0 || x >= N) return b.price(y);
+    const k = Math.floor(x);
+    return p[k] + (p[k + 1] - p[k]) * (x - k);
+  };
+}
+
+function evaluatePC(model) {
+  const { bonds, T, pc } = model;
+  const K = pc.K, nb = bonds.length, sq = Math.sqrt(T);
+  const m = Array.from({ length: K }, (_, k) => ((pc.drift[k] ?? 0) / 100) * T);    // factor mean move, % (yield units)
+  const s = Array.from({ length: K }, (_, k) => ((pc.vol[k] ?? 0) / 100) * sq);     // factor sd, %
+  const mu = bonds.map((b) => b.load.reduce((a, l, k) => a + l * m[k], 0));
+  const sd = bonds.map((b) => b.load[0] * s[0]);                                     // along PC1
+  const sdTot = bonds.map((b) => Math.sqrt(b.load.reduce((a, l, k) => a + (l * s[k]) ** 2, 0)));
+  const price = bonds.map((b, i) => priceTable(b, b.fwdYield + mu[i], Math.max(sdTot[i], 0.01)));
+  // Convexity: with zero drift each bond's expected price is its forward price (its total variance over all factors).
+  const n = Math.round((2 * Z_MAX) / STEP);
+  const convexity = bonds.map((b, i) => {
+    let acc = 0;
+    for (let k = 0; k <= n; k++) {
+      const z = -Z_MAX + k * STEP;
+      acc += (k === 0 || k === n ? 1 : k % 2 ? 4 : 2) * price[i](b.fwdYield + sdTot[i] * z) * phi(z);
+    }
+    return (acc * STEP) / 3 - b.fwdClean;
+  });
+  const ratioAt = (i, dy) => (price[i](bonds[i].fwdYield + mu[i] + dy) - convexity[i]) / bonds[i].cf;
+  // Outer nodes: PC2 and PC3 (Gauss–Hermite); one node when the model has PC1 only.
+  const [gx, gw, step] = pc.fast ? [GH8_X, GH8_W, 0.1] : [GH_X, GH_W, 0.05];
+  let outer = [{ w: 1, off: bonds.map(() => 0) }];
+  for (let k = 1; k < K; k++) {
+    outer = outer.flatMap((o) => gx.map((x, j) => ({ w: o.w * gw[j], off: o.off.map((v, i) => v + bonds[i].load[k] * s[k] * x) })))
+      .filter((o) => o.w > 1e-6);   // the dropped corners hold < 1e-5 of the probability (weights renormalised)
+  }
+  const prob = new Array(nb).fill(0);
+  let fair = 0, wsum = 0;
+  for (const o of outer) {
+    const r = line1D(nb, (i, z) => ratioAt(i, o.off[i] + sd[i] * z), step);
+    r.prob.forEach((p, i) => { prob[i] += o.w * p; });
+    fair += o.w * r.mean;
+    wsum += o.w;
+  }
+  prob.forEach((_, i) => { prob[i] /= wsum; });
+  fair /= wsum;
+  const ratio = (i, z) => ratioAt(i, sd[i] * z);
+  const line = line1D(nb, ratio, STEP);
+  return {
+    prob, fair, zs: line.zs, env: line.env, ctd: line.ctd, switches: line.switches, mu, sd, ratio, muG: m[0], sdG: s[0],
+    nbFair: bonds.map((b) => b.fwdClean - fair * b.cf), K, factorMean: m, factorSd: s,
+    // Cheapest bond for standardised factor moves z[k] (from their expected path).
+    ctdAt: (z) => {
+      let best = 0, v = Infinity;
+      for (let i = 0; i < nb; i++) {
+        const r = ratioAt(i, bonds[i].load.reduce((a, l, k) => a + l * s[k] * (z[k] ?? 0), 0));
+        if (r < v) { v = r; best = i; }
+      }
+      return best;
+    },
+  };
+}
+
 // The basket with today's yields moved by `bp` in the generic yield: each bond by beta × bp.
 // Repo is held at the base level.
 function shifted(contract, market, opts, base, bp) {
@@ -154,6 +274,7 @@ export function oaDV01(contract, market, opts, curve, bp = 0) {
 // CTD probabilities and DV01s across shifts (bp) in today's generic yield: the option-adjusted DV01
 // against the DV01 / CF of the bond that is CTD at each level (beta-weighted, per 100 face).
 export function sweep(contract, market, opts, curve, shiftsBp) {
+  if (opts.pc) opts = { ...opts, pc: { ...opts.pc, fast: true } };   // a picture: lighter quadrature
   const base = prepare(contract, market, opts);
   return shiftsBp.map((bp) => {
     const model = shifted(contract, market, opts, base, bp);

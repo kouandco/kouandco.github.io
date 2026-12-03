@@ -7,17 +7,18 @@ evening, US closes at night, and DTCC and overnight fixings the next morning (`.
 | Page | What it shows |
 |------|---------------|
 | `homepage.html` | Menu of the tools and generic yields from the actual benchmark bonds (`index.html` redirects here) |
-| `CTD.html` | Bond futures CTD model: CTD probabilities, fair futures and fair net basis from a parametric normal model; draggable generic curve with drift and vol per point; editable basket, bonds can be added |
+| `CTD.html` | Bond futures CTD model: CTD probabilities, fair futures and fair net basis from a parametric normal model; draggable generic curve with drift and vol per point; editable basket, bonds can be added; or scenarios driven by the curve's PC1–3 (CTD probabilities integrated over level, slope and curvature, CTD map by PC1 × PC2) |
 | `BMNT.html` | Bond monitor: every nominal UST, Bund, OAT and BTP with realised vol, 3m carry and roll down, editable repo curve with boxing premium, futures fly hedge and hedged returns, recent and upcoming auctions |
 | `EURX.html` | Eurex EFP gross basis and EFS invoice spreads, trade by trade |
 | `DTCC.html` | USD SOFR, EUR 6M Euribor / €STR and GBP SONIA swaps reported to the DTCC repository, every day archived, trade by trade at the key-rate tenors or grouped into key-rate brackets: flow by tenor, hour and venue, spot VWAPs; trade types (outright, curve, fly, swap spread, invoice); DTCC trades vs the Eurex Clearing par rates; USD swap spread (DTCC SOFR − Treasury par, time-matched) |
 | `CFTC.html` | Treasury futures positioning from the CFTC Commitments of Traders (asset managers, leveraged funds, dealers), weekly since 2006, in contracts, DV01 or 10Y equivalents |
 | `FIHG.html` | DV01 hedge calculator with futures or bonds, single or fly |
 | `GP.html` | History of bond yields, prices and asset swap spreads, generic yields, swap rates, Eurex futures, gross basis, invoice spreads and WIRP pricing; formulas over the series (spreads, flies), line chart, scatter with OLS regression, rolling and matrix correlation |
+| `PCA.html` | PCA of daily changes in the UST, Bund, OAT and BTP fitted curves (1–30Y): loadings, variance explained, factor history, rich / cheap tenors to the factors, 3m–2y window |
 | `WIRP.html` | Fed, ECB and BoE moves priced meeting by meeting by the OIS curves |
 | `IRS.html` | USD and EUR swap pricer on the Eurex Clearing curves: NPV, par rate, PV01, DV01, cashflows; every field two-way, editable par swap curve |
 | `TEST.html` | Backtest of trades of up to 5 legs (bond, ASW, futures, IRS) from a start date: notional or DV01 sizing, repo and haircut, entry / target / stop / holding period; cash P&L, return on capital and on balance sheet. Trades kept in the browser (export / import JSON) |
-| `BLOT.html` | Portfolio key-rate risk (1–30Y) on the government curve, swap curve and ASW, plus futures gross basis per contract: ΔV for 1bp in one point with everything else unchanged |
+| `BLOT.html` | Portfolio key-rate risk (1–30Y) on the government curve, swap curve and ASW, plus futures gross basis per contract: ΔV for 1bp in one point with everything else unchanged; or risk on the PC factors (level, slope, curvature) with a 1-day 1σ and a three-instrument factor hedge |
 
 ## Data sources
 

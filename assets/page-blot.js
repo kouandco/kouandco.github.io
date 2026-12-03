@@ -1,6 +1,7 @@
 import { $, COLORS, el, fmt, footnotes, frame, heat, MARKETS, plot, segmented, showError } from "./common.js";
 import { ASW_INDEX, IRS_TENORS, KR, SIDES, SWAP_INDEX, TYPES, krWeights, legNow, loadUniverse } from "./positions.js";
 import { tradeBuilder } from "./tradebuilder.js";
+import { CURVES, PC_NAMES, PC_SHORT, WINDOWS, loadPCA, pcaWindow, setPcaWindow } from "./pca.js";
 
 frame("BLOT");
 const app = $("#app");
@@ -42,11 +43,43 @@ const SWAP_GOVT = { "USD SOFR": "UST", "EUR €STR": "DE", "EUR 6M": "DE", "GBP 
 // Buckets of the curve risk: key rates (1-30Y), or the futures CTDs as anchor points: a position at maturity t is
 // split between the two CTDs either side of it (all to the nearest beyond the ends), so each bucket is the risk a
 // contract hedges. USD and GBP use the Treasury contracts' CTDs, EUR the German ones.
-const BUCKETS = [{ code: "kr", label: "Key rates" }, { code: "ctd", label: "Futures CTDs" }];
+const BUCKETS = [{ code: "kr", label: "Key rates" }, { code: "ctd", label: "Futures CTDs" }, { code: "pc", label: "PC factors" }];
 const CTD_SLOTS = [["2Y", "TU", "DU"], ["5Y", "FV", "OE"], ["10Y", "TY", "RX"], ["Ultra 10Y", "UXY", null], ["Bond", "US", null], ["Ultra bond", "WN", "UB"]];
 let bucketCode = (() => { try { return localStorage.getItem("blotBuckets") ?? "kr"; } catch { return "kr"; } })();
+// PC factors: each currency's rate risk on the principal components of one curve (PCA page), from bonds or swaps:
+//   Bond: USD on Treasuries, EUR on Bunds, OATs or BTPs (chosen), GBP on Treasuries (no gilt curve on the site).
+//   IRS:  USD on SOFR, EUR on €STR or 6M Euribor (chosen), GBP on SONIA.
+// Loaded on first use.
+const stored = (key, fallback, allowed) => { try { const v = localStorage.getItem(key); return allowed.includes(v) ? v : fallback; } catch { return fallback; } };
+const keep = (key, v) => { try { localStorage.setItem(key, v); } catch { /* storage unavailable */ } };
+let pcWin = pcaWindow();
+let pcSrc = stored("blotPcSrc", "govt", ["govt", "irs"]);
+let pcEur = { govt: stored("blotPcEur", "DE", ["DE", "FR", "IT"]), irs: stored("blotPcEurIrs", "EUR6M", ["ESTR", "EUR6M"]) };
+const PCAS = {};                   // curve|window -> PCA, null while loading, false if unavailable
+const pcMarket = (ccy) => (pcSrc === "irs" ? { "$": "SOFR", "€": pcEur.irs, "£": "SONIA" }[ccy] ?? "SOFR" : ccy === "€" ? pcEur.govt : "UST");
+const pcLabel = (code) => CURVES.find((c) => c.code === code)?.label ?? code;
+function pcaOf(ccy) { return PCAS[`${pcMarket(ccy)}|${pcWin}`] || null; }
+// True once the PCAs in use are loaded; otherwise starts loading them and renders again when they arrive.
+function pcReady() {
+  const keys = [...new Set(["$", "€", "£"].map(pcMarket))].map((m) => [m, `${m}|${pcWin}`]);
+  for (const [m, key] of keys) {
+    if (PCAS[key] !== undefined) continue;
+    PCAS[key] = null;
+    loadPCA(m, pcWin).then((P) => { PCAS[key] = P; render(); }).catch((e) => { console.warn("PCA unavailable", e); PCAS[key] = false; render(); });
+  }
+  return keys.every(([, key]) => PCAS[key]);
+}
 function bucketing(code) {
-  if (code !== "ctd") return { code: "kr", labels: KR.map((k) => `${k}Y`), weights: (ccy, t) => krWeights(t) };
+  if (code === "pc" && pcReady()) {
+    return {
+      code: "pc", labels: PC_NAMES,
+      titles: PC_NAMES.map((n, k) => `${n}: one unit moves the tenor that moves most by 1bp (loadings on the PCA page)`),
+      weights: (ccy, t) => PC_NAMES.map((_, k) => pcaOf(ccy).at(k, t)),
+      // 1-day 1 sd of each factor (bp), for the risk in money: factors are uncorrelated over the window.
+      volDay: (ccy) => pcaOf(ccy).volDay,
+    };
+  }
+  if (code !== "ctd") return { code: "kr", labels: KR.map((k) => `${k}Y`), weights: (ccy, t) => krWeights(t), pending: code === "pc" };
   const anchors = {};
   const anchorsFor = (ccy) => (anchors[ccy] ??= CTD_SLOTS.map(([, us, eu], i) => {
     const c = ccy === "€" ? eu : us;
@@ -265,7 +298,9 @@ function render() {
   // ---- totals by currency
   const byCcy = {};
   const tot = (ccy) => (byCcy[ccy] ??= { govt: 0, swap: 0, asw: 0, basis: 0 });
-  for (const [k, s] of [["govt", govt], ["swap", swap], ["asw", asw]]) for (const r of Object.values(s)) tot(r.ccy)[k] += r.kr.reduce((a, b) => a + b, 0);
+  // Parallel totals on key rates, whose weights sum to 1 (PC exposures do not add up to a parallel move).
+  const flat = BK.code === "pc" ? riskOf(pos, B) : { govt, swap, asw };
+  for (const k of ["govt", "swap", "asw"]) for (const r of Object.values(flat[k])) tot(r.ccy)[k] += r.kr.reduce((a, b) => a + b, 0);
   for (const r of Object.values(basis)) tot(r.ccy).basis += r.dv;
   // Rates +1bp: government and swap curves both up 1bp, spreads unchanged — the same in every basis.
   tiles.replaceChildren(...Object.entries(byCcy).flatMap(([c, t]) => [
@@ -282,7 +317,19 @@ function render() {
     el("div", { class: "row", style: { marginBottom: "6px" } }, el("span", { class: "amber" }, "Risk basis"),
       segmented(BASES, B.code, (v) => { basisCode = v; try { localStorage.setItem("blotBasis", v); } catch { /* storage unavailable */ } render(); }),
       el("span", { class: "amber", style: { marginLeft: "16px" } }, "Buckets"),
-      segmented(BUCKETS, BK.code, (v) => { bucketCode = v; try { localStorage.setItem("blotBuckets", v); } catch { /* storage unavailable */ } render(); })),
+      segmented(BUCKETS, bucketCode, (v) => { bucketCode = v; try { localStorage.setItem("blotBuckets", v); } catch { /* storage unavailable */ } render(); }),
+      ...(bucketCode === "pc" ? [
+        el("span", { class: "amber", style: { marginLeft: "16px" } }, "PCA of"),
+        segmented([{ code: "govt", label: "Bond curves" }, { code: "irs", label: "IRS curves" }], pcSrc, (v) => { pcSrc = v; keep("blotPcSrc", v); render(); }),
+        el("span", { class: "amber", style: { marginLeft: "16px" } }, "EUR"),
+        segmented(CURVES.filter((c) => c.ccy === "€" && c.kind === pcSrc), pcEur[pcSrc], (v) => {
+          pcEur[pcSrc] = v; keep(pcSrc === "irs" ? "blotPcEurIrs" : "blotPcEur", v); render();
+        }),
+        el("span", { class: "amber", style: { marginLeft: "16px" } }, "PCA window"),
+        segmented(WINDOWS, pcWin, (v) => { pcWin = v; setPcaWindow(v); render(); }),
+      ] : []),
+      BK.pending ? el("span", { class: Object.values(PCAS).includes(false) ? "down" : "muted" },
+        Object.values(PCAS).includes(false) ? "PCA data unavailable: showing key rates" : "Loading the PCA… (key rates meanwhile)") : null),
     curveTable([
       { id: "govt", label: "Govt", store: govt, keys: codes, ccy: mccy, name: mkt },
       // In Govt + ASW, SONIA has no government curve on the site and keeps its IRS risk.
@@ -318,8 +365,18 @@ function render() {
 const HEDGE_FUTS = { "$": ["TU", "FV", "TY", "UXY", "US", "WN"], "€": ["DU", "OE", "RX", "UB"] };
 const HEDGE_INDEX = { "$": ["USD SOFR"], "€": ["EUR 6M", "EUR €STR"], "£": ["GBP SONIA"] };
 
+// PC factors: three instruments for three factors (2Y, 10Y and 30Y swaps; the 2Y, 10Y and long-bond futures), so the
+// factor exposures are offset exactly.
+const PC_HEDGE = { irs: [2, 10, 30], "$": ["TU", "TY", "US"], "€": ["DU", "RX", "UB"] };
 // On CTD anchors the IRS run to the anchors' CTD maturities (one per bucket, like the key-rate tenors).
 function hedgeCandidates(ccy, BK) {
+  if (BK.code === "pc") {
+    if (hedge.mode === "irs") {
+      const ix = hedge.index[ccy] ?? HEDGE_INDEX[ccy]?.[0];
+      return ix ? PC_HEDGE.irs.map((T) => ({ leg: { type: "irs", id: ix, tenor: T, fixed: null, side: 1, qtyMode: "notional", qty: 1e6 }, unit: 1e6, label: `${ix} ${T}Y` })) : [];
+    }
+    return (PC_HEDGE[ccy] ?? []).filter((c) => U.futs[c]).map((c) => ({ leg: { type: "fut", id: c, side: 1, qtyMode: "notional", qty: 1 }, unit: 1, label: `${c} ${U.futs[c].expiry}` }));
+  }
   if (hedge.mode === "irs") {
     const ix = hedge.index[ccy] ?? HEDGE_INDEX[ccy]?.[0];
     if (!ix) return [];
@@ -380,7 +437,10 @@ function renderHedge(pos, B, risk, BK) {
   const cands = hedgeCandidates(ccy, BK);
   const picks = solveHedge(R, cands, BK, ccy);
   const legs = picks.map((p) => ({ ...p.leg, side: Math.sign(p.n), qty: Math.abs(p.n) * p.unit }));
-  const hedged = riskOf([...pos, ...legs.map((leg) => ({ leg, now: legNow(U, leg) }))], B, BK);
+  const hedgedPos = [...pos, ...legs.map((leg) => ({ leg, now: legNow(U, leg) }))];
+  const hedged = riskOf(hedgedPos, B, BK);
+  // ASW and basis totals on key rates (weights summing to 1), whatever the buckets.
+  const flatNow = BK.code === "pc" ? riskOf(pos, B) : risk, flatAfter = BK.code === "pc" ? riskOf(hedgedPos, B) : hedged;
   const left = ratesVector(hedged, ccy, nb);
   const sumAbs = (v) => v.reduce((a, x) => a + Math.abs(x), 0);
 
@@ -415,18 +475,24 @@ function renderHedge(pos, B, risk, BK) {
     val(now, bold), val(after - now, bold), val(after, bold));
   const section = (title) => el("tr", {}, el("td", { class: "l amber", colspan: 4, style: { paddingTop: "8px" } }, title));
   const byKey = (store) => Object.fromEntries(Object.entries(store).filter(([, r]) => r.ccy === ccy).map(([k, r]) => [k, r.kr ? r.kr.reduce((x, y) => x + y, 0) : r.dv]));
-  const aswNow = byKey(risk.asw), aswAfter = byKey(hedged.asw);
-  const basNow = byKey(risk.basis), basAfter = byKey(hedged.basis);
+  const aswNow = byKey(flatNow.asw), aswAfter = byKey(flatAfter.asw);
+  const basNow = byKey(flatNow.basis), basAfter = byKey(flatAfter.basis);
   const keys = (x, y) => [...new Set([...Object.keys(x), ...Object.keys(y)])].filter((k) => Math.abs(x[k] ?? 0) >= 0.5 || Math.abs(y[k] ?? 0) >= 0.5);
   const tot = (v) => v.reduce((a, x) => a + x, 0);
   const aswKeys = keys(aswNow, aswAfter), basKeys = keys(basNow, basAfter);
   const riskTable = el("div", { class: "table-wrap" }, el("table", { class: "compact" },
     el("thead", {}, el("tr", {}, ["", "Current", "Hedge", "Remaining"].map((h, i) => el("th", { class: i ? "" : "l" }, h)))),
     el("tbody", {},
-      section(`Rates: ΔV for +1bp at each ${BK.code === "ctd" ? "CTD anchor" : "maturity"} (${ccy})`),
+      section(BK.code === "pc" ? `Rates: ΔV for +1 unit of each factor (${ccy}, ${pcLabel(pcMarket(ccy))} PCA)`
+        : `Rates: ΔV for +1bp at each ${BK.code === "ctd" ? "CTD anchor" : "maturity"} (${ccy})`),
       BK.labels.map((lab, k) => line(lab, R[k], left[k])),
-      line("Parallel +1bp", tot(R), tot(left), { bold: true }),
-      el("tr", {}, el("td", { class: "l muted" }, `Σ |ΔV| over ${BK.code === "ctd" ? "anchors" : "maturities"}`), el("td", { class: "muted" }, fmt.ccy(ccy, sumAbs(R))), el("td", {}, ""),
+      BK.code === "pc"
+        ? (() => { const sd = (v) => Math.sqrt(v.reduce((a, x, k) => a + (x * BK.volDay(ccy)[k]) ** 2, 0));
+          const r = line("1-day 1σ", sd(R), sd(left), { bold: true });
+          r.children[2].replaceChildren("");                   // a change in a σ is not a hedge P&L
+          return r; })()
+        : line("Parallel +1bp", tot(R), tot(left), { bold: true }),
+      el("tr", {}, el("td", { class: "l muted" }, `Σ |ΔV| over ${BK.code === "ctd" ? "anchors" : BK.code === "pc" ? "factors" : "maturities"}`), el("td", { class: "muted" }, fmt.ccy(ccy, sumAbs(R))), el("td", {}, ""),
         el("td", { class: "muted" }, fmt.ccy(ccy, sumAbs(left)))),
       ...(B.implied !== "asw" ? [section("ASW: ΔV for +1bp of every ASW"),
         ...(aswKeys.length ? aswKeys.map((k) => line(MARKETS.find((m) => m.code === k)?.label ?? k, aswNow[k] ?? 0, aswAfter[k] ?? 0)) : [el("tr", {}, el("td", { class: "l muted", colspan: 4 }, "none"))]),
@@ -445,8 +511,12 @@ function renderHedge(pos, B, risk, BK) {
       el("div", {}, el("h2", {}, "Suggested hedge"), table, el("div", { class: "row", style: { marginTop: "6px" } }, add)),
       el("div", {}, el("h2", {}, "Risk: current, hedge, remaining"), riskTable)),
     footnotes(
-      `Buckets: as chosen for the curve risk above (${BK.code === "ctd" ? "futures CTD anchors" : "key rates"}).`,
-      hedge.mode === "irs"
+      `Buckets: as chosen for the curve risk above (${BK.code === "ctd" ? "futures CTD anchors" : BK.code === "pc" ? "PC factors" : "key rates"}).`,
+      BK.code === "pc"
+        ? (hedge.mode === "irs" ? "PC factors: par swaps at 2Y, 10Y and 30Y" : `PC factors: ${(PC_HEDGE[ccy] ?? []).join(", ")} futures (each at its CTD's maturity)`)
+          + ", one per factor, solved to offset level, slope and curvature exposure and rounded. Key-rate risk can remain: it is the part the three factors do not explain."
+        : null,
+      BK.code === "pc" ? null : hedge.mode === "irs"
         ? (BK.code === "ctd" ? "IRS: par swaps to each CTD's maturity" : "IRS: one par swap at each key tenor") + ", sized by least squares on the buckets and rounded to 1mm."
         : "Futures: lots from a least-squares fit on the buckets, each contract's risk at its CTD's maturity (DV01 per lot = CTD DV01 / CF), rounded to whole lots.",
       "The whole risk is hedged in one go: what is left cannot be reduced with these instruments, so a second run suggests nothing.",
@@ -478,17 +548,31 @@ function curveTable(groups, B, BK) {
     el("thead", {},
       el("tr", {}, el("th", { class: "l" }, ""), spans.map((g) => el("th", { colspan: g.n, class: "th-group", style: { borderLeft: "1px solid #3a3a3a", ...(g.implied ? { color: "#6a6a6a" } : {}) } },
         g.label, sup(g.note), g.implied ? sup(4) : null))),
-      el("tr", {}, el("th", { class: "l" }, BK.code === "ctd" ? "CTD anchor" : "Maturity"), shown.map((c) => el("th", { style: { ...sep(c), ...(c.implied ? { color: "#6a6a6a" } : {}) } }, c.label, sup(c.colNote), el("div", { class: "unit" }, c.ccy))))),
+      el("tr", {}, el("th", { class: "l" }, BK.code === "ctd" ? "CTD anchor" : BK.code === "pc" ? "Factor" : "Maturity"), shown.map((c) => el("th", { style: { ...sep(c), ...(c.implied ? { color: "#6a6a6a" } : {}) } }, c.label, sup(c.colNote), el("div", { class: "unit" }, c.ccy))))),
     el("tbody", {},
       BK.labels.map((m, k) => el("tr", {}, el("td", { class: "l", title: BK.titles?.[k] ?? null, style: { whiteSpace: "nowrap" } }, m), shown.map((c) => cell(c.kr[k], c, c.total)))),
-      el("tr", { style: { borderTop: "1px solid #3a3a3a" } }, el("td", { class: "l" }, el("b", {}, "Total")),
-        shown.map((c) => cell(c.kr.reduce((a, b) => a + b, 0), c, true))))));
+      BK.code === "pc"
+        // Factors are uncorrelated: the 1-day 1 sd P&L is the root sum of squares of exposure × factor vol. Rates only
+        // (ASW curves do not move with the government factors' vol).
+        ? el("tr", { style: { borderTop: "1px solid #3a3a3a" } }, el("td", { class: "l", title: "One standard deviation of the 1-day P&L from the three factors" }, el("b", {}, "1-day 1σ")),
+          shown.map((c) => {
+            if (c.implied || !(c.rate || c.total)) return el("td", { class: "muted", style: sep(c) }, "–");
+            const v = Math.sqrt(c.kr.reduce((a, x, k) => a + (x * BK.volDay(c.ccy)[k]) ** 2, 0));
+            return el("td", { style: sep(c) }, v < 0.5 ? "·" : el("b", {}, fmt.ccy(c.ccy, v)));
+          }))
+        : el("tr", { style: { borderTop: "1px solid #3a3a3a" } }, el("td", { class: "l" }, el("b", {}, "Total")),
+          shown.map((c) => cell(c.kr.reduce((a, b) => a + b, 0), c, true))))));
   const notes = [
     "Euribor: 6M Euribor IRS, projected on the 6M Euribor curve and discounted on €STR. SOFR, €STR and SONIA are overnight-index swaps.",
     "ASW: bond yield − IRS rate at the same maturity; UST against SOFR, Bund, OAT and BTP against 6M Euribor.",
     "Total: every government and IRS curve +1bp at that maturity together, spreads unchanged, summed per currency. The same in every risk basis.",
     `Grey: implied in the ${B.label} basis (${B.note}), so it carries no risk of its own.`
       + (B.code === "GA" ? " SONIA has no government curve here and keeps its IRS risk." : ""),
+    ...(BK.code === "pc" ? [`PC factors: ΔV for +1 unit of each principal component, one unit moving the tenor that moves most by 1bp. A position at maturity t `
+      + `has exposure DV01 × loading(t) to each factor. ${pcSrc === "irs" ? "IRS" : "Bond"} curves, ${WINDOWS.find((w) => w.code === pcWin)?.label} window: `
+      + ["$", "€", "£"].map((c) => `${c} on the ${pcLabel(pcMarket(c))} PCA (daily vol ${pcaOf(c).volDay.map((v) => v.toFixed(1)).join(" / ")}bp)`).join(", ")
+      + (pcSrc === "irs" ? "; bonds and ASW are moved by the same swap-curve shapes. " : (" (no gilt curve here); swaps and ASW are moved by the same government-curve shapes. "))
+      + "1-day 1σ: √Σ (exposure × the factor's daily vol)², the factors being uncorrelated."] : []),
     ...(BK.code === "ctd" ? ["CTD anchors: each position's risk is split between the two futures CTDs either side of its maturity (all to the nearest "
       + "beyond the ends), so each row is the risk that contract hedges. USD and GBP use the Treasury contracts' CTDs (TU, FV, TY, UXY, US, WN), "
       + "EUR the German ones (DU, OE, RX, UB). Hover a row for the CTDs and their maturities."] : []),
@@ -548,5 +632,10 @@ function methodNote() {
       + "Futures: the CTD's yield (futures DV01 = CTD DV01 / CF) plus the gross basis: futures = (CTD price − gross basis) / CF, so +1 tick of basis "
       + "lowers the futures by tick / CF."),
     el("li", {}, "Ticks: 1/32 for Treasury futures, 0.01 for Eurex. DV01s from today's closes; swap rates from the Eurex Clearing curves of the latest close."),
-    el("li", {}, "Rows are not added across currencies; totals are per currency.")));
+    el("li", {}, "Rows are not added across currencies; totals are per currency."),
+    el("li", {}, "PC factors: the risk on the first three principal components (level, slope, curvature) of daily changes in one curve per currency over the chosen window (PCA page): "
+      + "bond curves (UST; Bund, OAT or BTP; GBP on UST) or IRS curves (SOFR; €STR or 6M Euribor; SONIA, from DTCC par swap VWAPs). "
+      + "Each factor's loading is linear between the key-rate tenors, so a position's factor exposure is its key-rate risk weighted by the loadings. "
+      + "One unit of a factor moves the tenor that moves most by 1bp. The factors are uncorrelated over the window, so the 1-day 1σ P&L is the root sum of squares of exposure × daily factor vol. "
+      + "The hedge uses three instruments for three factors; whatever key-rate risk is left is not explained by the factors.")));
 }

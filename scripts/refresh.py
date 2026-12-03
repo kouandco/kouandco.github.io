@@ -22,12 +22,13 @@ import eurex_trades
 import futures
 import history
 import markets
+import pca
 import spreads
 import wirp
 from common import DATA, write_json
 
-# Order matters: markets use the curves for asset swap spreads; futures, WIRP and the GP history use
-# the market and curve files; the DTCC check reads the archived par swap rates, and swap spreads the
+# Order matters: markets use the curves for asset swap spreads; the PCA curves, futures, WIRP and the GP history
+# use the market and curve files; the DTCC check reads the archived par swap rates, and swap spreads the
 # swap rates and DTCC histories.
 STEPS = [
     ("Eurex trades", eurex_trades.build),
@@ -35,6 +36,7 @@ STEPS = [
     ("DTCC swaps", dtcc.build),
     ("Swap spreads", spreads.build),
     *[(f"Market {code}", lambda code=code: markets.build(code)) for code in markets.SOURCES],
+    ("PCA curves", pca.build),
     ("Futures baskets", futures.build),
     ("Auctions", auctions.build),
     ("Policy pricing", wirp.build),
