@@ -19,6 +19,8 @@ const BLURB = {
     + "entry, target, stop and holding period. Cash P&L, return on capital and on balance sheet.",
   BLOT: "Risk of a portfolio of bonds, ASW, futures and swaps by point: government curve, swap curve, ASW and futures basis, each moved 1bp "
     + "with everything else unchanged, or on the curve's PC factors with a 1-day 1σ.",
+  IVSP: "Invoice spreads by currency, contract, expiry and fixing: latest trades and history from DTCC or Eurex, the matching forward swap, "
+    + "futures price, and lots and swap notional for a given DV01.",
   IRS: "Price a USD or EUR swap: notional, fixed rate, spread, conventions and dates in, NPV out (or NPV in, rate out). Drag the swap curve to reprice.",
 };
 

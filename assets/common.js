@@ -7,6 +7,7 @@ export const PAGES = [
   { code: "BMNT", href: "BMNT.html", title: "Bond Monitor" },
   { code: "EURX", href: "EURX.html", title: "Eurex Flow" },
   { code: "DTCC", href: "DTCC.html", title: "Swap Flow" },
+  { code: "IVSP", href: "IVSP.html", title: "Invoice Spreads" },
   { code: "CFTC", href: "CFTC.html", title: "Treasury Positioning" },
   { code: "FIHG", href: "FIHG.html", title: "Fixed Income Hedge" },
   { code: "GP", href: "GP.html", title: "Historical Graphs" },
