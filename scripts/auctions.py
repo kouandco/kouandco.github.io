@@ -65,28 +65,52 @@ def ust():
 
 # ---------------------------------------------------------------- Germany
 
+def outlook_key(href):
+    """Sort the quarterly issuance outlooks oldest first: issuance_outlook_2026_en.xlsx is the Q1 plan,
+    ..._Update_Q4_en.xlsx the Q4 update."""
+    year = re.search(r"_(20\d\d)_", href)
+    quarter = re.search(r"Q(\d)", href, re.I)
+    return int(year.group(1)) if year else 0, int(quarter.group(1)) if quarter else 1
+
+
 def germany():
-    site = "https://www.deutsche-finanzagentur.de/en/federal-securities/issuances"
+    root = "https://www.deutsche-finanzagentur.de"
+    site = f"{root}/en/federal-securities/issuances"
+    # The calendar page no longer lists the auctions in a table: it links the
+    # quarterly issuance outlooks (Excel). Read them all, oldest first, so a later update wins.
+    page = get(f"{site}/issuance-calendar").text
+    links = sorted(set(re.findall(r'href="([^"]*/auktionen/[^"]*_en\.xlsx)"', page, re.I)), key=outlook_key)
+    if not links:
+        raise ValueError("no issuance outlook spreadsheet linked on the issuance calendar page")
+    rows = {}
+    for href in links:
+        sheet = pd.read_excel(io.BytesIO(get(href if href.startswith("http") else root + href).content), header=None)
+        head = sheet.index[sheet[0].astype(str).str.strip() == "Serial number"]
+        if not len(head):
+            raise ValueError(f"no header row in {href}")
+        t = sheet.iloc[head[0] + 1:].set_axis([str(c).strip() for c in sheet.iloc[head[0]]], axis=1)
+        for r in t.to_dict("records"):
+            d = pd.to_datetime(r["Date"], errors="coerce")
+            security = str(r["Security"]).strip()
+            if pd.isna(d) or security.startswith("Bubill"):
+                continue
+            term = r.get("Term to maturity/ Remaining term*")
+            rows[(d.date(), security, str(term))] = (r, href)
     out = []
-    cal = pd.read_html(io.StringIO(get(f"{site}/issuance-calendar").text))
-    for t in cal:
-        for r in t.itertuples(index=False):
-            m = re.match(r"(\d\d\.\d\d\.\d{4})", str(r[0]))
-            issuance = re.sub(r"\s+", " ", str(r[1]))
-            if not m or issuance.startswith("Bubill"):
-                continue
-            d = datetime.strptime(m.group(1), "%d.%m.%Y").date()
-            if not window(d):
-                continue
-            isin = re.search(r"DE[0-9A-Z]{10}", issuance)
-            mat = re.match(r"(\d\d\.\d\d\.\d{4})", str(r[4]))
-            cpn = re.match(r"([\d.]+)", str(r[3]))
-            name = re.sub(r"DE[0-9A-Z]{10}|\((R|N)\)", "", issuance).replace("30 Y", "30Y").strip()
-            out.append(deal(d, "Syndicate" if "syndicate" in issuance.lower() else "Auction", name, isin.group(0) if isin else None,
-                            datetime.strptime(mat.group(1), "%d.%m.%Y").date() if mat else None,
-                            float(cpn.group(1)) if cpn else None, str(r[2]).replace(" € bn", "").strip() + " €bn" if "bn" in str(r[2]) else str(r[2]),
-                            "(R)" in issuance, None, f"{site}/issuance-calendar"))
-    for t in pd.read_html(io.StringIO(get(f"{site}/syndicates").text)):
+    for (d, security, _), (r, href) in sorted(rows.items(), key=lambda x: (x[0][0], x[0][1], x[0][2])):
+        if not window(d):
+            continue
+        isin = r["ISIN"] if isinstance(r["ISIN"], str) and r["ISIN"].strip() else None
+        mat = pd.to_datetime(r["Maturity"], errors="coerce")
+        cpn = pd.to_numeric(r["Coupon"], errors="coerce")
+        vol = pd.to_numeric(r["Volume in € mn"], errors="coerce")
+        kind = str(r["Type"]).strip()
+        out.append(deal(d, "Auction", security, isin.strip() if isin else None,
+                        None if pd.isna(mat) else mat.date(),
+                        None if pd.isna(cpn) else round(float(cpn) * 100, 3),   # the file gives 0.029 for 2.9%
+                        None if pd.isna(vol) else f"{vol / 1000:.1f} €bn",
+                        {"Reopening": True, "New issue": False}.get(kind), None, f"{site}/issuance-calendar"))
+    for t in pd.read_html(io.StringIO(get(f"{site}/syndicates").text), flavor="lxml"):
         for r in t.itertuples(index=False):
             try:
                 d = datetime.strptime(str(r[0])[:10], "%Y-%m-%d").date()
@@ -185,15 +209,21 @@ SOURCES = {"UST": ust, "DE": germany, "IT": italy, "FR": france}
 
 def build():
     data = {"built": str(date.today()), "markets": {}}
+    failed = []
     for code, f in SOURCES.items():
         try:
             data["markets"][code] = f()
         except Exception as e:  # keep the other markets if one issuer's site changes
             print(f"  {code} auctions failed: {e}")
+            failed.append(f"{code}: {type(e).__name__}: {e}")
             data["markets"][code] = {"source": "unavailable", "calendar": None, "deals": [], "error": str(e)[:200]}
         data["markets"][code]["deals"].sort(key=lambda x: x["date"])
         print(f"{code}: {len(data['markets'][code]['deals'])} auctions / syndications")
     write_json(DATA / "auctions.json", data)
+    # The markets that worked are saved above; still fail the step, so the status bar shows it and
+    # refresh.py --check alerts if it lasts (a broken Germany once left only an empty list).
+    if failed:
+        raise RuntimeError("; ".join(failed))
 
 
 if __name__ == "__main__":
