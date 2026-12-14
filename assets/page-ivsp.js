@@ -42,12 +42,16 @@ const compact = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;    
 const short = (iso) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(2, 4)}`;
 const comboName = (mode, p) => (mode === "out" ? p[0] : mode === "spr" ? `${p[1]} − ${p[0]}` : `2×${p[0]} − ${p[1]} − ${p[2]}`);
 
-// Amounts typed as 100000, 100,000, 100k, 2.5m or 1bn.
-function parseAmount(s) {
+// An amount typed in the field's unit (DV01 in thousands, notional in millions, lots in lots); a suffix
+// (k, m, mm, bn) overrides the unit, so 100 and 100k are the same DV01.
+function parseAmount(s, unit = 1) {
   const m = String(s).trim().replace(/,/g, "").match(/^(\d*\.?\d+)\s*(k|m|mm|mn|b|bn)?$/i);
   if (!m) return NaN;
-  return +m[1] * ({ k: 1e3, m: 1e6, mm: 1e6, mn: 1e6, b: 1e9, bn: 1e9 }[(m[2] ?? "").toLowerCase()] ?? 1);
+  const mult = { k: 1e3, m: 1e6, mm: 1e6, mn: 1e6, b: 1e9, bn: 1e9 }[(m[2] ?? "").toLowerCase()];
+  return +m[1] * (mult ?? unit);
 }
+// In thousands or millions, to 1 decimal place when not a whole number: 100, 12.5, 131.2.
+const inUnit = (x, unit) => (x == null || !isFinite(x) ? "–" : (x / unit).toLocaleString("en-US", { maximumFractionDigits: 1 }));
 
 // The invoice swaps in one DTCC day file (scripts/dtcc.py page_file), as rows. `grp` links the legs of a package
 // (trades executed together), which is how DTCC trades of a contract spread or fly are found.
@@ -118,6 +122,7 @@ function start(contracts, curveData, gp, summary, markets) {
     source: hashParam("s", null),
     // Sizing input: the structure's DV01, or one leg's lots or swap notional ("lots1", "ntl0", …).
     size: { by: hashParam("by", "dv01"), value: Number(hashParam("v", "100000")) || 100000 },
+    dir: hashParam("d", "long", ["long", "short"]),   // long the structure: long ASW (buy futures, pay IRS) on legs with a + weight
     view: "pkg",   // trades panel of a structure: "pkg" (package trades) or a leg's product code
   };
 
@@ -181,7 +186,7 @@ function start(contracts, curveData, gp, summary, markets) {
   async function render() {
     const xs = normalise();
     const my = ++token;
-    setHash({ c: state.ccy, m: state.mode, p: state.legs.join(","), x: state.x ?? "", i: state.fixing, s: state.source, by: state.size.by, v: state.size.value });
+    setHash({ d: state.dir, c: state.ccy, m: state.mode, p: state.legs.join(","), x: state.x ?? "", i: state.fixing, s: state.source, by: state.size.by, v: state.size.value });
     renderControls(xs);
     if (!state.x) { body.replaceChildren(el("p", { class: "muted" }, "No expiry with invoice trades in every leg.")); return; }
     body.replaceChildren(el("p", { class: "muted" }, state.source === "eurex" ? "Loading Eurex EFS trades…" : `Loading the last ${DTCC_DAYS[state.mode]} days of DTCC trades…`));
@@ -220,7 +225,7 @@ function start(contracts, curveData, gp, summary, markets) {
         ? segmented(SOURCES[ccy], state.source, (v) => { state.source = v; state.x = null; render(); })
         : el("span", {}, SOURCES[ccy][0].label))),
     mode === "out" ? "" : el("div", { class: "muted small", style: { marginTop: "4px" } },
-      `Level = ${comboName(mode, state.legs)} (invoice spreads, bp). Buying it: ${mode === "spr" ? `buy the ${state.legs[1]} invoice spread, sell ${state.legs[0]}` : `buy the ${state.legs[0]} invoice spread, sell ${state.legs[1]} and ${state.legs[2]}`}.`));
+      `Level = ${comboName(mode, state.legs)} (invoice spreads, bp).`));
   }
 
   // ---- data for one leg
@@ -412,6 +417,7 @@ function start(contracts, curveData, gp, summary, markets) {
     const scale = w.map((x) => Math.abs(x) / Math.max(...w.map(Math.abs)));
     const draw = () => {
       const { by, value } = state.size;
+      const dir = state.dir === "long" ? 1 : -1;
       const m = by.match(/^(lots|ntl)(\d)$/);
       let D = value;
       if (m) {
@@ -419,11 +425,12 @@ function start(contracts, curveData, gp, summary, markets) {
         const per = m[1] === "lots" ? l.lotDV01 : l.swap?.unitDV01;
         D = per ? (value * per) / scale[+m[2]] : NaN;
       }
+      const unitOf = (key) => (key === "dv01" ? 1e3 : key.startsWith("ntl") ? 1e6 : 1);
       const input = (key, shown, enabled, label) => {
-        const node = el("input", { type: "text", inputmode: "decimal", value: key === by ? fmt.int(value) : shown, disabled: !enabled,
-          class: key === by ? "changed" : null, style: { width: "9em", textAlign: "right" }, "aria-label": label });
+        const node = el("input", { type: "text", inputmode: "decimal", value: key === by ? inUnit(value, unitOf(key)) : shown, disabled: !enabled,
+          class: key === by ? "changed" : null, style: { width: "7em", textAlign: "right" }, "aria-label": label });
         node.addEventListener("change", () => {
-          const v = parseAmount(node.value);
+          const v = parseAmount(node.value, unitOf(key));
           if (isFinite(v) && v > 0) { state.size = { by: key, value: v }; setHash({ by: key, v }); }
           draw();
         });
@@ -434,28 +441,33 @@ function start(contracts, curveData, gp, summary, markets) {
         const dv = D * scale[i];
         const lots = l.lotDV01 && isFinite(dv) ? dv / l.lotDV01 : null;
         const ntl = l.swap && isFinite(dv) ? dv / l.swap.unitDV01 : null;
-        const side = w[i] > 0 ? "pay fixed · buy fut" : "rec fixed · sell fut";
+        const long = w[i] * dir > 0;
         return el("tr", {},
           el("td", { class: "l" }, `${l.prod} ${monYY(ctx.x)}`),
-          el("td", { class: `l ${w[i] > 0 ? "pos" : "neg"}` }, side),
+          el("td", { class: `l ${long ? "pos" : "neg"}` }, long ? "Long ASW: buy futures, pay IRS" : "Short ASW: sell futures, receive IRS"),
           el("td", { class: "l", title: l.swap ? `swap ${l.swap.start} → ${l.swap.end}` : "" }, l.bond?.name ?? "–"),
           el("td", {}, l.swap ? `${short(l.swap.start)} → ${short(l.swap.end)}` : "–"),
           el("td", {}, l.swap ? `${l.swap.par.toFixed(3)}%` : "–"),
           el("td", { title: l.futures ? `${l.futures.src}, ${l.futures.date}` : "" }, l.futures ? fmt.n(l.futures.price, 3) : "–"),
           el("td", { title: "Yield of the deliverable at futures × CF on the swap start date" }, l.fwdYield == null ? "–" : `${l.fwdYield.toFixed(3)}%`),
           el("td", { class: "edit" }, input(`lots${i}`, lots == null ? "–" : fmt.int(lots), !!l.lotDV01, `${l.prod} lots`)),
-          el("td", { class: "edit" }, input(`ntl${i}`, ntl == null ? "–" : fmt.int(Math.round(ntl / 1e3) * 1e3), !!l.swap, `${l.prod} swap notional`)),
-          el("td", {}, isFinite(dv) ? fmt.ccy(sym, dv) : "–"));
+          el("td", { class: "edit" }, input(`ntl${i}`, inUnit(ntl, 1e6), !!l.swap, `${l.prod} swap notional (mm)`)),
+          el("td", {}, isFinite(dv) ? `${sym}${inUnit(dv, 1e3)}k` : "–"));
       });
-      const head = ["Leg", "Side", "Deliverable", "Swap", "Curve rate", "Futures", "Fut yield", "Lots", `Notional (${sym})`, "DV01"];
+      const head = ["Leg", "Position", "Deliverable", "Swap", "Curve rate", "Futures", "Fut yield", "Lots", `Notional (${sym}mm)`, "DV01"];
+      const legText = (i) => `${w[i] * dir > 0 ? "long" : "short"} ${L[i].prod} ASW`;
       host.replaceChildren(
         el("div", { class: "row", style: { marginBottom: "8px" } }, el("h2", { style: { margin: 0 } }, "Package"),
-          el("label", {}, `DV01 (${sym}/bp)`), input("dv01", isFinite(D) ? fmt.int(D) : "–", true, "DV01"),
-          el("span", { class: "muted small" }, ctx.mode === "fly" ? "belly; wings carry half each" : ctx.mode === "spr" ? "on each leg" : "")),
+          segmented([{ code: "long", label: "Long" }, { code: "short", label: "Short" }], state.dir, (v) => { state.dir = v; setHash({ d: v }); draw(); }),
+          el("span", {}, `${ctx.name}${ctx.mode === "out" ? " invoice spread" : ""}`),
+          el("label", {}, `DV01 (${sym}k/bp)`), input("dv01", inUnit(D, 1e3), true, "DV01 (k)"),
+          el("span", { class: "muted small" }, ctx.mode === "fly" ? "on the belly; wings carry half each" : ctx.mode === "spr" ? "on each leg" : "")),
+        el("p", { class: "small", style: { margin: "0 0 6px" } }, `${dir > 0 ? "Long" : "Short"} ${ctx.name} = ${L.map((_, i) => legText(i)).join(" + ")}: `
+          + `gains if ${ctx.mode === "out" ? "the invoice spread" : "the level"} ${dir > 0 ? "rises" : "falls"} (swap rate up against the futures yield on the long legs).`),
         el("div", { class: "table-wrap" }, el("table", {},
           el("thead", {}, el("tr", {}, head.map((h, i) => el("th", { class: i < 3 ? "l" : "" }, h)))),
           el("tbody", {}, rows))),
-        footnotes("Type the DV01, or any leg's lots or swap notional (100k, 2.5m and 1bn work); the rest is solved so futures and swap carry the same forward DV01 on each leg. Lots need the contract's CFs, on file for the front contract only."));
+        footnotes("Type the DV01 (in thousands), or any leg's lots or swap notional (in millions); the rest is solved so futures and swap carry the same forward DV01 on each leg. Lots need the contract's CFs, on file for the front contract only."));
     };
     draw();
     return host;
@@ -588,7 +600,7 @@ function methodNote() {
   return el("section", { class: "panel", style: { marginTop: "10px" } }, el("h2", {}, "Method"),
     el("ul", { class: "note" },
       el("li", {}, "Invoice spread = fixed rate of a forward swap from the futures delivery date to the deliverable's maturity − the deliverable's yield implied by the futures price (forward price = futures × CF on the delivery date), in bp."),
-      el("li", {}, "Spread = second leg − first; fly = 2 × belly − wings. Buying a leg's invoice spread is paying fixed on the swap and buying the futures."),
+      el("li", {}, "Spread = second leg − first; fly = 2 × belly − wings. Long a leg (long its ASW) = buy the futures and pay fixed on the swap: it gains when the swap rate rises against the futures yield."),
       el("li", {}, "USD: DTCC, SOFR swaps DTCC flags as packaged with a Treasury futures contract. EUR: Eurex EFS trades (spread computed from each trade's swap rate and futures price) or DTCC (€STR and 6M Euribor)."),
       el("li", {}, "Curve rate: par rate of the leg's swap off Eurex Clearing's curves. Futures: Eurex EFP VWAP for EUR; for USD, implied by the latest DTCC trade with a reported spread.")));
 }
