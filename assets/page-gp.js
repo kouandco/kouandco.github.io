@@ -48,6 +48,34 @@ const bondName = (m, id) => store.markets[m].bonds.find((b) => b.id === id)?.nam
 const basketBondName = (c, isin) => store.futures[c]?.basket.find((b) => b.id === isin)?.name
   ?? Object.values(store.markets).flatMap((mk) => mk.bonds).find((b) => b.id === isin)?.name ?? isin;
 
+// ---- Futures contracts (basis and invoice spread pickers)
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const PRODUCTS = ["TU", "FV", "TY", "UXY", "US", "WN", "RX", "OE", "DU", "UB", "OAT", "IK", "BTS"];
+const productOrder = (c) => PRODUCTS.indexOf(c) + 1 || 99;
+const productLabel = (c) => (store.futures[c]?.name ? `${c} · ${store.futures[c].name}` : c);
+// Contract month as YYYY-MM: Eurex series use 2027-03, DTCC trade series Mar-27.
+const ym = (x) => (/^[A-Z][a-z]{2}-\d\d$/.test(x) ? `20${x.slice(4)}-${String(MON.indexOf(x.slice(0, 3)) + 1).padStart(2, "0")}` : x);
+const contractLabel = (m) => `${MON[+m.slice(5, 7) - 1]} ${m.slice(0, 4)}`;
+const dayLabel = (d) => `${+d.slice(8, 10)} ${MON[+d.slice(5, 7) - 1]}${d.slice(0, 4) === new Date().toISOString().slice(0, 4) ? "" : ` ${d.slice(0, 4)}`}`;
+// Latest value of a series in a { dates, series } table and its date, or null if it never traded.
+function lastObs(table, key) {
+  const v = table.series[key] ?? [];
+  for (let i = v.length - 1; i >= 0; i--) if (v[i] != null) return { value: v[i], date: table.dates[i] };
+  return null;
+}
+// One product's contracts, newest first. The default is the one traded most recently (the nearer on a tie),
+// marked active: invoice swaps roll before the contract month, so the calendar alone would pick the wrong one.
+// last(contract) → its latest trade date or null.
+function contractOptions(contracts, last) {
+  const month = new Date().toISOString().slice(0, 7);
+  const list = contracts.map((code) => ({ code, m: ym(code), d: last(code) })).sort((a, b) => b.m.localeCompare(a.m));
+  const active = list.filter((c) => c.d).sort((a, b) => b.d.localeCompare(a.d) || a.m.localeCompare(b.m))[0];
+  return {
+    preferred: active?.code ?? list[0]?.code,
+    options: list.map((c) => [c.code, `${contractLabel(c.m)}${c === active ? " · active" : c.m < month ? " · expired" : ""} · ${c.d ? `last ${dayLabel(c.d)}` : "no trades"}`]),
+  };
+}
+
 // Business-day settlement after a trade date (weekends only).
 function settleAfter(d, n) {
   const t = parseDate(d);
@@ -258,13 +286,12 @@ async function start() {
     } else if (state.kind === "swap") {
       const s = select(Object.keys(store.swaps.series).map((k) => [k, k]), "USD SOFR 10Y");
       controls = [s, el("button", { class: "btn", onclick: () => add(`S|${s.value}`) }, "Add")];
-    } else if (state.kind === "spread" || state.kind === "dtcc" || (state.kind === "inv" && source() === "dtcc")) {
+    } else if (state.kind === "spread" || state.kind === "dtcc") {
       // Lists from one source: [key to add, label]; DTCC trade series by prefix.
       const trade = (prefix) => Object.keys(store.dtccTrades.series).filter((k) => k.startsWith(`${prefix}|`)).map((k) => [`T|${k}`, k.slice(prefix.length + 1)]);
       const lists = {
         "spread/traded": [trade("SPREAD"), "T|SPREAD|USD SOFR 10Y on-the-run"],
         "spread/derived": [Object.keys(store.spreads.series).map((k) => [`SS|${k}`, k]), "SS|USD swap spread 10Y"],
-        "inv/dtcc": [[...trade("INVSPREAD").map(([k, l]) => [k, `${l} · invoice spread (bp)`]), ...trade("INV").map(([k, l]) => [k, `${l} · swap rate (%)`])], null],
         "dtcc/outright": [Object.keys(store.dtcc.series).map((k) => [`D|${k}`, k.replace(" @NY", " (14:30–16:30 New York)")]), "D|USD SOFR 10Y"],
         "dtcc/curve": [trade("CURVE"), "T|CURVE|USD SOFR 2s10s"],
         "dtcc/fly": [trade("FLY"), "T|FLY|USD SOFR 2s5s10s"],
@@ -275,18 +302,60 @@ async function start() {
     } else if (state.kind === "fut") {
       const s = select(Object.keys(store.eurex.series).filter((k) => k.startsWith("FUT|")).map((k) => [k.slice(4), k.slice(4).replace("|", " ")]));
       controls = [s, el("button", { class: "btn", onclick: () => add(`F|${s.value}`) }, "Add")];
-    } else if (state.kind === "basis") {
-      const keys = Object.keys(store.eurex.series).filter((k) => k.startsWith("BASIS|")).map((k) => k.split("|").slice(1));
-      const contracts = [...new Set(keys.map(([c, x]) => `${c}|${x}`))];
-      const cSel = select(contracts.map((c) => [c, c.replace("|", " ")]), contracts.find((c) => c.startsWith("RX|")));
-      const bSel = el("select", { style: { maxWidth: "22em" } });
-      const fill = () => bSel.replaceChildren(...keys.filter(([c, x]) => `${c}|${x}` === cSel.value).map(([c, , isin]) => el("option", { value: isin }, basketBondName(c, isin))));
-      cSel.addEventListener("change", fill);
-      fill();
-      controls = [cSel, bSel, el("button", { class: "btn", onclick: () => add(`X|${cSel.value}|${bSel.value}`) }, "Add")];
-    } else if (state.kind === "inv") {
-      const s = select(Object.keys(store.eurex.series).filter((k) => k.startsWith("INV|")).map((k) => [k.slice(4), k.slice(4).replaceAll("|", " ")]));
-      controls = [s, el("button", { class: "btn", onclick: () => add(`I|${s.value}`) }, "Add")];
+    } else if (state.kind === "basis" || state.kind === "inv") {
+      // (DTCC curve →) product → contract → bond, leg or measure, with each one's latest value. The contract
+      // traded most recently is chosen by default; bonds and legs that traded most recently come first.
+      const dtcc = state.kind === "inv" && source() === "dtcc";
+      const table = dtcc ? store.dtccTrades : store.eurex;
+      let rows;
+      if (dtcc) {
+        // INVSPREAD|USD SOFR TY Mar-27 (invoice spread, bp) and INV|… (swap rate, %)
+        rows = Object.keys(table.series).filter((k) => /^INV(SPREAD)?\|/.test(k)).map((k) => {
+          const [kind, name] = k.split("|");
+          const m = name.match(/^(.*) (\S+) ([A-Z][a-z]{2}-\d\d)$/);
+          return m && { key: `T|${k}`, series: k, index: m[1], product: m[2], contract: m[3],
+            text: kind === "INV" ? "swap rate" : "invoice spread", unit: kind === "INV" ? "%" : "bp" };
+        }).filter(Boolean);
+      } else {
+        const basis = state.kind === "basis";
+        rows = Object.keys(table.series).filter((k) => k.startsWith(basis ? "BASIS|" : "INV|")).map((k) => {
+          const [, product, contract, item] = k.split("|");
+          return { key: `${basis ? "X" : "I"}|${product}|${contract}|${item}`, series: k, index: "", product, contract,
+            text: basis ? basketBondName(product, item) : item === "all" ? "all trades" : item, unit: basis ? "c" : "bp" };
+        });
+      }
+      for (const r of rows) r.last = lastObs(table, r.series);
+      const uniq = (xs) => [...new Set(xs)];
+      const indexSel = select(uniq(rows.map((r) => r.index)).map((i) => [i, i]), "USD SOFR");
+      const productSel = el("select");
+      const contractSel = el("select");
+      const itemSel = el("select", { style: { maxWidth: "26em" } });
+      const inIndex = () => rows.filter((r) => r.index === indexSel.value);
+      const fillItems = () => {
+        const items = inIndex().filter((r) => r.product === productSel.value && r.contract === contractSel.value)
+          .sort((a, b) => (b.last?.date ?? "").localeCompare(a.last?.date ?? "") || a.text.localeCompare(b.text));
+        itemSel.replaceChildren(...items.map((r) => el("option", { value: r.key },
+          `${r.text} · ${r.last ? `${r.last.value.toFixed(r.unit === "c" ? 1 : 2)} ${r.unit} (${dayLabel(r.last.date)})` : "no trades"}`)));
+      };
+      const fillContracts = () => {
+        const rs = inIndex().filter((r) => r.product === productSel.value);
+        const lastOf = (c) => rs.filter((r) => r.contract === c && r.last).map((r) => r.last.date).sort().at(-1) ?? null;
+        const { options, preferred } = contractOptions(uniq(rs.map((r) => r.contract)), lastOf);
+        contractSel.replaceChildren(...options.map(([v, t]) => el("option", { value: v, selected: v === preferred || null }, t)));
+        fillItems();
+      };
+      const fillProducts = () => {
+        const ps = uniq(inIndex().map((r) => r.product)).sort((a, b) => productOrder(a) - productOrder(b) || a.localeCompare(b));
+        const usual = indexSel.value.startsWith("USD") ? "TY" : "RX";
+        const keep = ps.includes(productSel.value) ? productSel.value : ps.includes(usual) ? usual : ps[0];
+        productSel.replaceChildren(...ps.map((c) => el("option", { value: c, selected: c === keep || null }, productLabel(c))));
+        fillContracts();
+      };
+      indexSel.addEventListener("change", fillProducts);
+      productSel.addEventListener("change", fillContracts);
+      contractSel.addEventListener("change", fillItems);
+      fillProducts();
+      controls = [...(dtcc ? [indexSel] : []), productSel, contractSel, itemSel, el("button", { class: "btn", onclick: () => add(itemSel.value) }, "Add")];
     } else if (state.kind === "wirp") {
       const bankSel = select(["Fed", "ECB", "BoE"].map((b) => [b, b]), "Fed");
       const mSel = el("select");
@@ -330,7 +399,7 @@ async function start() {
     picker.replaceChildren(el("h2", {}, "Add a series"),
       segmented(KINDS, state.kind, (k) => { state.kind = k; renderPicker(); }),
       SOURCES[state.kind] ? el("div", { class: "row", style: { marginTop: "6px" } }, el("span", { class: "amber" }, "Source"),
-        segmented(SOURCES[state.kind].map(([code, label]) => ({ code, label })), source(), (v) => { state.source[state.kind] = v; renderPicker(); })) : null,
+        segmented(SOURCES[state.kind].map(([code, label]) => ({ code, label })), source(), (v) => { state.source[state.kind] = v; renderPicker(); })) : "",
       el("div", { class: "row", style: { margin: "10px 0 4px" } }, ...controls, msg),
       el("p", { class: "note" }, hint));
   }
