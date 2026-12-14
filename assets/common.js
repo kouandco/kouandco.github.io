@@ -253,3 +253,20 @@ export function footnotes(...items) {
 export function sup(n) {
   return n ? el("sup", { class: "fn" }, String(n)) : null;
 }
+
+// ---------------------------------------------------------------- visit log
+
+// Sends this page view's browser time zone to /__tz, a Cloudflare Worker (seankou-tz) that stores it in
+// the D1 database seankou-visits with the visitor's network owner and IP location. The IP location is
+// where a corporate proxy or cloud desktop leaves the internet; the browser time zone is where the person
+// is. Only on the live site, never from a local copy; it must never break a page.
+if (/^(www\.)?seankou\.com$/.test(location.hostname)) {
+  try {
+    navigator.sendBeacon("/__tz", JSON.stringify({
+      path: location.pathname,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      off: -new Date().getTimezoneOffset(),
+      lang: navigator.language,
+    }));
+  } catch (e) { /* ignore */ }
+}
