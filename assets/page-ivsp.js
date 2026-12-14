@@ -474,51 +474,65 @@ function start(contracts, curveData, gp, summary, markets) {
     return host;
   }
 
+  // Two charts: each leg's IRS rate and futures yield (%), and the invoice spread or the structure's level (bp).
+  // Futures yield on a day = swap rate − invoice spread (daily VWAPs), so it is there on days with a spread.
   function historyPanel(ctx) {
-    const node = el("div", { class: "plot" });
-    const host = el("section", { class: "panel" }, el("h2", {}, `History: ${ctx.name} ${expiryLabel(ctx.x)} vs ${ctx.fixing.label}`), node);
-    const data = [];
-    let layout = { yaxis: { title: { text: "bp" } }, legend: { orientation: "h", y: 1.12 } };
+    const chart = (title, data, layout, note, empty) => {
+      const node = el("div", { class: "plot" });
+      const host = el("section", { class: "panel" }, el("h2", {}, title));
+      if (!data.some((t) => t.x.length)) { host.append(el("p", { class: "muted" }, empty)); return host; }
+      host.append(node, footnotes(note));
+      requestAnimationFrame(() => plot(node, data, { legend: { orientation: "h", y: 1.14 }, ...layout }, 320));
+      return host;
+    };
+    const tag = `${expiryLabel(ctx.x)} · ${ctx.fixing.label}`;
+
+    const rates = ctx.legs.flatMap((l, i) => {
+      const rt = l.history.filter((d) => d.rate != null);
+      const fy = l.history.filter((d) => d.rate != null && d.sp != null);
+      return [
+        { type: "scatter", mode: "lines", name: `${l.prod} IRS`, x: rt.map((d) => d.date), y: rt.map((d) => d.rate), line: { color: COLORS[i], width: 1.5 } },
+        { type: "scatter", mode: "lines+markers", name: `${l.prod} futures yield`, x: fy.map((d) => d.date), y: fy.map((d) => d.rate - d.sp / 100),
+          line: { color: COLORS[i], width: 1, dash: "dot" }, marker: { size: 4 } },
+      ];
+    });
+    const left = chart(`Futures yield and IRS rate · ${tag}`, rates, { yaxis: { title: { text: "%" }, tickformat: ".2f" } },
+      ctx.source === "eurex" ? "Daily lot-weighted Eurex VWAPs. Futures yield = IRS rate − invoice spread."
+        : "DTCC daily VWAPs. Futures yield = IRS rate − invoice spread, on the days DTCC reports a spread (about one trade in ten).",
+      "No history on file.");
+
+    const spreads = [];
     let note;
     if (ctx.mode === "out") {
       const l = ctx.legs[0];
-      const sp = l.history.filter((d) => d.sp != null), rt = l.history.filter((d) => d.rate != null);
-      if (!sp.length && !rt.length) { node.replaceWith(el("p", { class: "muted" }, "No history on file.")); return host; }
-      data.push(
-        { type: "scatter", mode: "lines+markers", name: "Invoice spread (bp, daily VWAP)", x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
-          line: { color: COLORS[0], width: 1.5 }, marker: { size: 5 } },
-        { type: "scatter", mode: "lines", name: "Swap rate (%, daily VWAP)", x: rt.map((d) => d.date), y: rt.map((d) => d.rate), yaxis: "y2",
-          line: { color: COLORS[1], width: 1 } });
+      const sp = l.history.filter((d) => d.sp != null);
+      spreads.push({ type: "scatter", mode: "lines+markers", name: "Daily VWAP", x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
+        line: { color: COLORS[0], width: 1.5 }, marker: { size: 5 } });
       if (ctx.source === "eurex") {
-        data.push({ type: "scatter", mode: "markers", name: "Trades (bp)", x: l.trades.map((r) => r.t.replace("T", " ")), y: l.trades.map((r) => r.sp),
+        spreads.push({ type: "scatter", mode: "markers", name: "Trades", x: l.trades.map((r) => r.t.replace("T", " ")), y: l.trades.map((r) => r.sp),
           marker: { color: COLORS[0], size: 3, opacity: 0.35 }, hovertemplate: "%{x}<br>%{y:.2f} bp<extra></extra>" });
       }
-      layout = { ...layout, yaxis2: { title: { text: "%" }, overlaying: "y", side: "right", showgrid: false, tickformat: ".2f" } };
-      note = ctx.source === "eurex"
-        ? `Eurex EFS trades, lot-weighted daily VWAPs.${splitNote(l)}`
-        : `DTCC daily VWAPs. DTCC reports the invoice spread on about one trade in ten: ${sp.length} days of spread against ${rt.length} of swap rate.`;
+      note = ctx.source === "eurex" ? `Eurex EFS trades.${splitNote(l)}` : "DTCC, as reported.";
     } else {
       const h = ctx.history;
-      if (!h.length) { node.replaceWith(el("p", { class: "muted" }, "No day on file with a spread in every leg.")); return host; }
-      data.push({ type: "scatter", mode: "lines+markers", name: `${ctx.name} (daily)`, x: h.map((d) => d.date), y: h.map((d) => d.sp),
+      spreads.push({ type: "scatter", mode: "lines+markers", name: ctx.name, x: h.map((d) => d.date), y: h.map((d) => d.sp),
         line: { color: COLORS[0], width: 1.5 }, marker: { size: h.map((d) => (d.fresh ? 6 : 3)) } });
       const pk = ctx.packages.filter((p) => p.sp != null);
       if (pk.length) {
-        data.push({ type: "scatter", mode: "markers", name: "Package trades", x: pk.map((p) => p.t.replace("T", " ")), y: pk.map((p) => p.sp),
+        spreads.push({ type: "scatter", mode: "markers", name: "Package trades", x: pk.map((p) => p.t.replace("T", " ")), y: pk.map((p) => p.sp),
           marker: { color: COLORS[2], size: 7, symbol: "diamond" }, hovertemplate: "%{x}<br>%{y:.2f} bp<extra></extra>" });
       }
       ctx.legs.forEach((l, i) => {
         const sp = l.history.filter((d) => d.sp != null);
-        data.push({ type: "scatter", mode: "lines", name: `${l.prod} (bp)`, x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
+        spreads.push({ type: "scatter", mode: "lines", name: l.prod, x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
           line: { color: COLORS[3 + i], width: 1, dash: "dot" }, visible: "legendonly" });
       });
-      note = (ctx.source === "eurex" ? "Daily level from each leg's lot-weighted Eurex VWAP, on days every leg traded."
-        : `Daily level from each leg's DTCC daily VWAP; a leg's spread is carried for up to ${STALE} report days (small dots), large dots: every leg reported that day.`)
-        + " Diamonds: package trades with a spread on every leg. Legs: click them in the legend.";
+      note = ctx.source === "eurex" ? "From each leg's daily Eurex VWAP, on days every leg traded. Legs: click in the legend."
+        : `From each leg's DTCC daily VWAP, carried up to ${STALE} report days (small dots). Legs: click in the legend.`;
     }
-    if (data.length) requestAnimationFrame(() => plot(node, data, layout, 360));
-    host.append(footnotes(note));
-    return host;
+    const right = chart(`Invoice spread${ctx.mode === "out" ? "" : `: ${ctx.name}`} · ${tag}`, spreads, { yaxis: { title: { text: "bp" } } }, note,
+      ctx.mode === "out" ? "No invoice spread on file." : "No day on file with a spread in every leg.");
+    return el("div", { class: "grid cols-2" }, left, right);
   }
 
   function splitNote(l) {
