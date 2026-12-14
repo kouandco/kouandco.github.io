@@ -81,15 +81,15 @@ function dtccInvoices(f) {
 }
 
 try {
-  const [futures, curves, gp, summary, ...list] = await Promise.all([
-    loadJSON("data/futures.json"), loadJSON("data/curves.json"), loadJSON("data/gp/dtcc_trades.json"), loadJSON("data/dtcc/summary.json"),
+  const [futures, curves, close, summary, ...list] = await Promise.all([
+    loadJSON("data/futures.json"), loadJSON("data/curves.json"), loadJSON("data/gp/dtcc_close.json"), loadJSON("data/dtcc/summary.json"),
     ...["UST", "DE", "FR", "IT"].map((m) => loadJSON(`data/markets/${m}.json`))]);
-  start(futures.contracts, curves, gp, summary, Object.fromEntries(list.map((m) => [m.market, m])));
+  start(futures.contracts, curves, close, summary, Object.fromEntries(list.map((m) => [m.market, m])));
 } catch (err) {
   showError(app, err);
 }
 
-function start(contracts, curveData, gp, summary, markets) {
+function start(contracts, curveData, close, summary, markets) {
   const asOf = parse(curveData.asOf);
   const curve = Object.fromEntries(Object.entries(curveData.curves).map(([k, v]) => [k, baseCurve(asOf, v)]));
   const thisMonth = new Date().toISOString().slice(0, 7);
@@ -127,12 +127,8 @@ function start(contracts, curveData, gp, summary, markets) {
   };
 
   const gpKey = (kind, ccy, fixing, prod, x) => `${kind}|${ccy} ${fixing.dtcc} ${prod} ${monYY(x)}`;
-  const lastObs = (key) => {
-    const s = gp.series[key];
-    if (!s) return null;
-    for (let i = s.length - 1; i >= 0; i--) if (s[i] != null) return { date: gp.dates[i], value: s[i] };
-    return null;
-  };
+  // DTCC closing values (data/gp/dtcc_close.json, sparse [[date, value], ...]): the day's last trade.
+  const lastObs = (key) => { const o = close.series[key]?.at(-1); return o ? { date: o[0], value: o[1] } : null; };
   const fixingOf = () => FIXINGS[state.ccy].find((f) => f.code === state.fixing);
 
   // Expiries of one contract: Eurex trades are priced against the front contract's basket only (its CFs are on
@@ -142,9 +138,9 @@ function start(contracts, curveData, gp, summary, markets) {
     const fixing = fixingOf();
     const front = contracts[prod]?.expiry;
     if (source === "eurex") return new Map(front ? [[front, null]] : []);
-    const re = new RegExp(`^INV(SPREAD)?\\|${ccy} ${fixing.dtcc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ${prod} ([A-Z][a-z]{2}-\\d\\d)$`);
+    const re = new RegExp(`^INV(SPREAD)?CLOSE\\|${ccy} ${fixing.dtcc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ${prod} ([A-Z][a-z]{2}-\\d\\d)$`);
     const xs = new Map(front ? [[front, null]] : []);
-    for (const k of Object.keys(gp.series)) {
+    for (const k of Object.keys(close.series)) {
       const m = k.match(re);
       if (!m) continue;
       const x = ymOf(m[2]), d = lastObs(k)?.date ?? null;
@@ -273,12 +269,9 @@ function start(contracts, curveData, gp, summary, markets) {
       split = cl;
       trades = cl.split ? gross.kept.filter((r) => (r.v > cuts.get(r.day)) === (fixing.code === "E6M")) : gross.kept;
       dropped = gross.dropped.length;
-      const byDay = new Map();
-      for (const r of trades) {
-        const d = byDay.get(r.day) ?? byDay.set(r.day, { date: r.day, q: 0, sq: 0, rq: 0 }).get(r.day);
-        d.q += r.lots; d.sq += r.sp * r.lots; d.rq += r.rate * r.lots;
-      }
-      history = [...byDay.values()].map((d) => ({ date: d.date, sp: d.sq / d.q, rate: d.rq / d.q }));
+      // Close: each day's last trade (trades are in time order).
+      const byDay = new Map(trades.map((r) => [r.day, { date: r.day, sp: r.sp, rate: r.rate, fy: r.rate - r.sp / 100 }]));
+      history = [...byDay.values()];
     } else {
       const fc = `${prod} ${monYY(x)}`;
       const all = (await Promise.all(dtccDays(ccy).map((d) => dayFile(ccy, d)))).flat();
@@ -286,9 +279,14 @@ function start(contracts, curveData, gp, summary, markets) {
         const bond = bondFor(r.mat);
         return { ...r, bond, fut: r.sp == null ? null : impliedFutures(bond, r.eff, r.rate - r.sp / 100) };
       });
-      const sp = gp.series[gpKey("INVSPREAD", ccy, fixing, prod, x)] ?? [];
-      const rt = gp.series[gpKey("INV", ccy, fixing, prod, x)] ?? [];
-      history = gp.dates.map((date, i) => ({ date, sp: sp[i] ?? null, rate: rt[i] ?? null })).filter((d) => d.sp != null || d.rate != null);
+      const byDate = new Map();
+      const add = (kind, field) => {
+        for (const [date, v] of close.series[gpKey(kind, ccy, fixing, prod, x)] ?? []) {
+          (byDate.get(date) ?? byDate.set(date, { date, sp: null, rate: null, fy: null }).get(date))[field] = v;
+        }
+      };
+      add("INVCLOSE", "rate"); add("INVSPREADCLOSE", "sp"); add("FUTYCLOSE", "fy");
+      history = [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
     }
 
     // The swap: start and end of the latest trade (its matched deliverable), else delivery to the model CTD's maturity.
@@ -322,11 +320,11 @@ function start(contracts, curveData, gp, summary, markets) {
       fwdYield = futures ? yieldFromPrice(pr.price, futures.price * bond.cf) : front?.model.bonds.find((b) => b.id === bond.id)?.fwdYield ?? null;
       if (fwdYield != null) lotDV01 = (pr.dv01(fwdYield) / bond.cf) * c.face / 100;
     }
-    // Latest spread: the last trade with one, else the last daily VWAP.
+    // Latest spread: the last trade with one, else the last close on file.
     const lastSp = [...trades].reverse().find((r) => r.sp != null);
     const lastHist = [...history].reverse().find((d) => d.sp != null);
     const latest = lastSp ? { value: lastSp.sp, date: lastSp.day, note: `${dayLabel(lastSp.day)} ${lastSp.time}` }
-      : lastHist ? { value: lastHist.sp, date: lastHist.date, note: `${dayLabel(lastHist.date)} daily VWAP` } : null;
+      : lastHist ? { value: lastHist.sp, date: lastHist.date, note: `${dayLabel(lastHist.date)} close` } : null;
     return { prod, c, isFront, trades, history, split, dropped, bond, swap, futures, fwdYield, lotDV01, latest,
       curveSp: swap && fwdYield != null ? (swap.par - fwdYield) * 100 : null };
   }
@@ -342,9 +340,9 @@ function start(contracts, curveData, gp, summary, markets) {
     if (mode === "out") return ctx;
 
     // History: daily level where every leg has a spread. DTCC spreads are sparse (about one trade in ten reports
-    // one), so a leg's last daily VWAP is carried for up to STALE report days; Eurex legs must trade that day.
+    // one), so a leg's last close is carried for up to STALE report days; Eurex legs must trade that day.
     const stale = source === "eurex" ? 0 : STALE;
-    const dates = source === "eurex" ? [...new Set(legData.flatMap((l) => l.history.map((d) => d.date)))].sort() : gp.dates;
+    const dates = source === "eurex" ? [...new Set(legData.flatMap((l) => l.history.map((d) => d.date)))].sort() : summary.days;
     const pos = new Map(dates.map((d, i) => [d, i]));
     const at = legData.map((l) => new Map(l.history.filter((d) => d.sp != null).map((d) => [d.date, d.sp])));
     const last = legData.map(() => null);
@@ -475,7 +473,7 @@ function start(contracts, curveData, gp, summary, markets) {
   }
 
   // Two charts: each leg's IRS rate and futures yield (%), and the invoice spread or the structure's level (bp).
-  // Futures yield on a day = swap rate − invoice spread (daily VWAPs), so it is there on days with a spread.
+  // Closing values: each day's last trade. Futures yield = swap rate − invoice spread of the last trade reporting a spread.
   function historyPanel(ctx) {
     const chart = (title, data, layout, note, empty) => {
       const node = el("div", { class: "plot" });
@@ -489,16 +487,16 @@ function start(contracts, curveData, gp, summary, markets) {
 
     const rates = ctx.legs.flatMap((l, i) => {
       const rt = l.history.filter((d) => d.rate != null);
-      const fy = l.history.filter((d) => d.rate != null && d.sp != null);
+      const fy = l.history.filter((d) => d.fy != null);
       return [
         { type: "scatter", mode: "lines", name: `${l.prod} IRS`, x: rt.map((d) => d.date), y: rt.map((d) => d.rate), line: { color: COLORS[i], width: 1.5 } },
-        { type: "scatter", mode: "lines+markers", name: `${l.prod} futures yield`, x: fy.map((d) => d.date), y: fy.map((d) => d.rate - d.sp / 100),
+        { type: "scatter", mode: "lines+markers", name: `${l.prod} futures yield`, x: fy.map((d) => d.date), y: fy.map((d) => d.fy),
           line: { color: COLORS[i], width: 1, dash: "dot" }, marker: { size: 4 } },
       ];
     });
     const left = chart(`Futures yield and IRS rate · ${tag}`, rates, { yaxis: { title: { text: "%" }, tickformat: ".2f" } },
-      ctx.source === "eurex" ? "Daily lot-weighted Eurex VWAPs. Futures yield = IRS rate − invoice spread."
-        : "DTCC daily VWAPs. Futures yield = IRS rate − invoice spread, on the days DTCC reports a spread (about one trade in ten).",
+      ctx.source === "eurex" ? "Closes: each day's last Eurex EFS trade. Futures yield = its IRS rate − invoice spread."
+        : "Closes: each day's last DTCC trade. Futures yield = IRS rate − invoice spread of the last trade reporting a spread (about one in ten do).",
       "No history on file.");
 
     const spreads = [];
@@ -506,13 +504,13 @@ function start(contracts, curveData, gp, summary, markets) {
     if (ctx.mode === "out") {
       const l = ctx.legs[0];
       const sp = l.history.filter((d) => d.sp != null);
-      spreads.push({ type: "scatter", mode: "lines+markers", name: "Daily VWAP", x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
+      spreads.push({ type: "scatter", mode: "lines+markers", name: "Close", x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
         line: { color: COLORS[0], width: 1.5 }, marker: { size: 5 } });
       if (ctx.source === "eurex") {
         spreads.push({ type: "scatter", mode: "markers", name: "Trades", x: l.trades.map((r) => r.t.replace("T", " ")), y: l.trades.map((r) => r.sp),
           marker: { color: COLORS[0], size: 3, opacity: 0.35 }, hovertemplate: "%{x}<br>%{y:.2f} bp<extra></extra>" });
       }
-      note = ctx.source === "eurex" ? `Eurex EFS trades.${splitNote(l)}` : "DTCC, as reported.";
+      note = ctx.source === "eurex" ? `Close: each day's last Eurex EFS trade; dots: every trade.${splitNote(l)}` : "Close: each day's last DTCC trade reporting a spread (package quotes excluded).";
     } else {
       const h = ctx.history;
       spreads.push({ type: "scatter", mode: "lines+markers", name: ctx.name, x: h.map((d) => d.date), y: h.map((d) => d.sp),
@@ -527,8 +525,8 @@ function start(contracts, curveData, gp, summary, markets) {
         spreads.push({ type: "scatter", mode: "lines", name: l.prod, x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
           line: { color: COLORS[3 + i], width: 1, dash: "dot" }, visible: "legendonly" });
       });
-      note = ctx.source === "eurex" ? "From each leg's daily Eurex VWAP, on days every leg traded. Legs: click in the legend."
-        : `From each leg's DTCC daily VWAP, carried up to ${STALE} report days (small dots). Legs: click in the legend.`;
+      note = ctx.source === "eurex" ? "From each leg's close (last Eurex trade), on days every leg traded. Legs: click in the legend."
+        : `From each leg's close (last DTCC trade with a spread), carried up to ${STALE} report days (small dots). Legs: click in the legend.`;
     }
     const right = chart(`Invoice spread${ctx.mode === "out" ? "" : `: ${ctx.name}`} · ${tag}`, spreads, { yaxis: { title: { text: "bp" } } }, note,
       ctx.mode === "out" ? "No invoice spread on file." : "No day on file with a spread in every leg.");

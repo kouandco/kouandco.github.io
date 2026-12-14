@@ -684,12 +684,33 @@ def weighted(g, col, weight, floor):
     return (float(np.average(g[col], weights=w)) if w.sum() > 0 else float(g[col].mean())), len(g)
 
 
+def last_kept(g, col, floor):
+    """The day's last print (by time) of `col` after the outlier screen of `weighted`: the closing trade."""
+    if len(g) >= 3:
+        dev = (g[col] - g[col].median()).abs()
+        g = g[dev <= max(floor, 8 * dev.median())]
+    return g.sort_values("ts").iloc[-1] if len(g) else None
+
+
+def package_quotes(inv):
+    """Invoice trades whose reported spread is the package's own quote, not the leg's invoice spread: a package
+    across contracts reporting the same spread size on every leg (the sign by side)."""
+    out = pd.Series(False, index=inv.index)
+    for _, legs in inv[inv["grp"].notna()].groupby("grp"):
+        if legs["fc"].nunique() > 1 and legs["sp"].notna().all() and np.ptp(legs["sp"].abs()) < 0.005:
+            out[legs.index] = True
+    return out
+
+
 def trade_series(ccy, df):
     """Daily series of one currency's trades: [date, series, value, trades].
     CURVE / FLY: spot packages of key-rate tenors, level in bp weighted by DV01 (curve: long − short; fly: 2 × belly − wings).
     SPREAD: traded swap spreads (bp, notional-weighted) of spot trades. USD: swaps maturing with the Treasury on
     the run that day ("10Y on-the-run") or with another Treasury; EUR, GBP: by standard tenor or matched bond.
-    INV: invoice swap rates (%, notional-weighted) by futures contract; INVSPREAD: their reported invoice spreads (bp)."""
+    INV: invoice swap rates (%, notional-weighted) by futures contract; INVSPREAD: their reported invoice spreads (bp).
+    Closing values (the day's last trade, for the IVSP page): INVCLOSE swap rate; INVSPREADCLOSE invoice spread and
+    FUTYCLOSE futures-implied yield (swap rate − spread, %) of the last trade reporting a spread that is the leg's
+    own (package quotes excluded)."""
     bonds = {}
     for market in {"USD": ["UST"], "EUR": ["DE", "FR", "IT"]}.get(ccy, []):
         path = DATA / "markets" / f"{market}.json"
@@ -745,6 +766,15 @@ def trade_series(ccy, df):
                 v, n = weighted(x, "rate", "ntl", 0.05)
                 if v is not None:
                     rows.append([day, f"INV|{name} {c}", round(v, 4), n])
+                r = last_kept(x, "rate", 0.05)
+                if r is not None:
+                    rows.append([day, f"INVCLOSE|{name} {c}", round(float(r["rate"]), 4), 1])
+            own = inv[inv["sp"].notna() & ~package_quotes(inv)]
+            for c, x in own.groupby("fc"):
+                r = last_kept(x, "sp", 3)
+                if r is not None:
+                    rows.append([day, f"INVSPREADCLOSE|{name} {c}", round(float(r["sp"]), 2), 1])
+                    rows.append([day, f"FUTYCLOSE|{name} {c}", round(float(r["rate"] - r["sp"] / 100), 4), 1])
     return rows
 
 
@@ -783,11 +813,16 @@ def write_trade_json(out):
     counts = out.groupby("series")["date"].nunique()
     last = out.groupby("series")["date"].max()
     recent = (pd.Timestamp(out["date"].max()) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
-    keep = counts.index[(counts >= 5) | (counts.index.str.match(r"INV(SPREAD)?\|") & (last >= recent))]
+    keep = counts.index[((counts >= 5) | (counts.index.str.match(r"INV(SPREAD)?\|") & (last >= recent))) & ~counts.index.str.contains("CLOSE|", regex=False)]
     wide = out[out["series"].isin(keep)].pivot_table(index="date", columns="series", values="value")
     write_json(DATA / "gp" / "dtcc_trades.json", {
         "dates": list(wide.index),
         "series": {k: [None if pd.isna(v) else float(v) for v in wide[k]] for k in sorted(wide.columns)},
+    })
+    # Closing values of invoice series for the IVSP page, sparse: series -> [[date, value], ...].
+    close = out[out["series"].str.contains("CLOSE|", regex=False)].sort_values("date")
+    write_json(DATA / "gp" / "dtcc_close.json", {
+        "series": {k: [[d, float(v)] for d, v in zip(x["date"], x["value"])] for k, x in close.groupby("series")},
     })
 
 
