@@ -442,32 +442,33 @@ function start(contracts, curveData, gp, summary, markets) {
         const lots = l.lotDV01 && isFinite(dv) ? dv / l.lotDV01 : null;
         const ntl = l.swap && isFinite(dv) ? dv / l.swap.unitDV01 : null;
         const long = w[i] * dir > 0;
+        const cls = long ? "pos" : "neg";
         return el("tr", {},
           el("td", { class: "l" }, `${l.prod} ${monYY(ctx.x)}`),
-          el("td", { class: `l ${long ? "pos" : "neg"}` }, long ? "Long ASW: buy futures, pay IRS" : "Short ASW: sell futures, receive IRS"),
-          el("td", { class: "l", title: l.swap ? `swap ${l.swap.start} → ${l.swap.end}` : "" }, l.bond?.name ?? "–"),
-          el("td", {}, l.swap ? `${short(l.swap.start)} → ${short(l.swap.end)}` : "–"),
-          el("td", {}, l.swap ? `${l.swap.par.toFixed(3)}%` : "–"),
+          el("td", { class: `l ${cls}` }, long ? "Buy" : "Sell"),
+          el("td", { class: "l" }, l.bond?.name ?? "–"),
           el("td", { title: l.futures ? `${l.futures.src}, ${l.futures.date}` : "" }, l.futures ? fmt.n(l.futures.price, 3) : "–"),
           el("td", { title: "Yield of the deliverable at futures × CF on the swap start date" }, l.fwdYield == null ? "–" : `${l.fwdYield.toFixed(3)}%`),
           el("td", { class: "edit" }, input(`lots${i}`, lots == null ? "–" : fmt.int(lots), !!l.lotDV01, `${l.prod} lots`)),
+          el("td", { class: `l ${cls}` }, long ? "Pay" : "Receive"),
+          el("td", { title: l.swap ? `${l.swap.start} → ${l.swap.end}` : "" }, l.swap ? `${short(l.swap.start)} → ${short(l.swap.end)}` : "–"),
+          el("td", {}, l.swap ? `${l.swap.par.toFixed(3)}%` : "–"),
           el("td", { class: "edit" }, input(`ntl${i}`, inUnit(ntl, 1e6), !!l.swap, `${l.prod} swap notional (mm)`)),
           el("td", {}, isFinite(dv) ? `${sym}${inUnit(dv, 1e3)}k` : "–"));
       });
-      const head = ["Leg", "Position", "Deliverable", "Swap", "Curve rate", "Futures", "Fut yield", "Lots", `Notional (${sym}mm)`, "DV01"];
-      const legText = (i) => `${w[i] * dir > 0 ? "long" : "short"} ${L[i].prod} ASW`;
+      const cols = [["Leg", "l"], ["Position", "l"], ["Deliverable", "l"], ["Price", ""], ["Yield", ""], ["Lots", ""],
+        ["Position", "l"], ["Start → maturity", ""], ["Rate", ""], [`Notional (${sym}mm)`, ""], [`DV01`, ""]];
       host.replaceChildren(
         el("div", { class: "row", style: { marginBottom: "8px" } }, el("h2", { style: { margin: 0 } }, "Package"),
           segmented([{ code: "long", label: "Long" }, { code: "short", label: "Short" }], state.dir, (v) => { state.dir = v; setHash({ d: v }); draw(); }),
-          el("span", {}, `${ctx.name}${ctx.mode === "out" ? " invoice spread" : ""}`),
+          el("span", {}, ctx.name),
           el("label", {}, `DV01 (${sym}k/bp)`), input("dv01", inUnit(D, 1e3), true, "DV01 (k)"),
-          el("span", { class: "muted small" }, ctx.mode === "fly" ? "on the belly; wings carry half each" : ctx.mode === "spr" ? "on each leg" : "")),
-        el("p", { class: "small", style: { margin: "0 0 6px" } }, `${dir > 0 ? "Long" : "Short"} ${ctx.name} = ${L.map((_, i) => legText(i)).join(" + ")}: `
-          + `gains if ${ctx.mode === "out" ? "the invoice spread" : "the level"} ${dir > 0 ? "rises" : "falls"} (swap rate up against the futures yield on the long legs).`),
+          ctx.mode === "out" ? "" : el("span", { class: "muted small" }, ctx.mode === "fly" ? "belly; wings half each" : "each leg")),
         el("div", { class: "table-wrap" }, el("table", {},
-          el("thead", {}, el("tr", {}, head.map((h, i) => el("th", { class: i < 3 ? "l" : "" }, h)))),
-          el("tbody", {}, rows))),
-        footnotes("Type the DV01 (in thousands), or any leg's lots or swap notional (in millions); the rest is solved so futures and swap carry the same forward DV01 on each leg. Lots need the contract's CFs, on file for the front contract only."));
+          el("thead", {},
+            el("tr", {}, el("th", {}, ""), el("th", { colspan: 5, class: "th-group" }, "Futures"), el("th", { colspan: 4, class: "th-group" }, "IRS (curve rate)"), el("th", {}, "")),
+            el("tr", {}, cols.map(([h, c]) => el("th", { class: c }, h)))),
+          el("tbody", {}, rows))));
     };
     draw();
     return host;
