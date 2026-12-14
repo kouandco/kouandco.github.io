@@ -770,15 +770,25 @@ def update_trade_series(days=None):
     out = pd.concat([old[~old["date"].isin(recomputed)], new])
     out = out.sort_values(["date", "series"]).reset_index(drop=True)
     out.to_csv(path, index=False)
-    counts = out.groupby("series")["date"].nunique()
-    wide = out[out["series"].isin(counts[counts >= 5].index)].pivot_table(index="date", columns="series", values="value")
+    write_trade_json(out)
     write_otr()
     write_ctd()
+    return out
+
+
+def write_trade_json(out):
+    """data/gp/dtcc_trades.json from the rows of dtcc_trades.csv: series with at least 5 days of data, and invoice
+    series (INV, INVSPREAD) that traded in the last 30 days however few days they have, so a contract that has just
+    become the active one is there from its first trades (DTCC reports the invoice spread on about one trade in ten)."""
+    counts = out.groupby("series")["date"].nunique()
+    last = out.groupby("series")["date"].max()
+    recent = (pd.Timestamp(out["date"].max()) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+    keep = counts.index[(counts >= 5) | (counts.index.str.match(r"INV(SPREAD)?\|") & (last >= recent))]
+    wide = out[out["series"].isin(keep)].pivot_table(index="date", columns="series", values="value")
     write_json(DATA / "gp" / "dtcc_trades.json", {
         "dates": list(wide.index),
         "series": {k: [None if pd.isna(v) else float(v) for v in wide[k]] for k in sorted(wide.columns)},
     })
-    return out
 
 
 # ---------------------------------------------------------------- outputs
