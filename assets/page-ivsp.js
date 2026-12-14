@@ -194,16 +194,17 @@ function start(contracts, curveData, gp, summary, markets) {
   function renderControls(xs) {
     const { ccy, mode } = state;
     const group = (label, ...nodes) => el("div", { class: "row", style: { gap: "6px" } }, el("label", {}, label), ...nodes);
-    const legSelect = (i, label) => el("select", { "aria-label": label, onchange: (e) => {
-      const p = e.target.value, j = state.legs.indexOf(p);
-      if (j >= 0) state.legs[j] = state.legs[i];   // picking another leg's contract swaps the two
+    // Leg pickers: buttons; picking another leg's contract swaps the two legs.
+    const legPick = (i) => segmented(PRODUCTS[ccy].map((p) => ({ code: p, label: p })), state.legs[i], (p) => {
+      const j = state.legs.indexOf(p);
+      if (j >= 0) state.legs[j] = state.legs[i];
       state.legs[i] = p; state.x = null; render();
-    } }, PRODUCTS[ccy].map((p) => el("option", { value: p, selected: p === state.legs[i] }, p)));
+    });
     const legControls = mode === "out"
       ? [group("Contract", segmented(PRODUCTS[ccy].map((p) => ({ code: p, label: p })), state.legs[0], (v) => { state.legs = [v]; state.x = null; render(); }))]
       : mode === "spr"
-        ? [group("Legs", legSelect(0, "First leg"), el("span", { class: "muted" }, "vs"), legSelect(1, "Second leg"))]
-        : [group("Belly", legSelect(0, "Belly")), group("Wings", legSelect(1, "First wing"), legSelect(2, "Second wing"))];
+        ? [group("Leg 1", legPick(0)), group("vs leg 2", legPick(1))]
+        : [group("Belly", legPick(0)), group("Wing 1", legPick(1)), group("Wing 2", legPick(2))];
     const expirySelect = el("select", { "aria-label": "Expiry", onchange: (e) => { state.x = e.target.value; render(); } },
       xs.map((e) => el("option", { value: e.x, selected: e.x === state.x },
         `${expiryLabel(e.x)}${e.front ? " · active" : e.x < thisMonth ? " · expired" : ""}${e.last ? ` · last ${dayLabel(e.last)}` : ""}`)));
@@ -391,6 +392,7 @@ function start(contracts, curveData, gp, summary, markets) {
         tile("Day VWAP spread", bp(vwap), last ? `${dayLabel(last.day)} · ${lastDay.length} trade${lastDay.length > 1 ? "s" : ""}` : ""),
         tile("Last swap rate", lastRate ? `${lastRate.rate.toFixed(4)}%` : "–", lastRate ? `${dayLabel(lastRate.day)} ${lastRate.time} · ${size(lastRate)}` : "no trade in range"),
         tile("Futures", l.futures ? fmt.n(l.futures.price, 3) : "–", l.futures ? `${dayLabel(l.futures.date)} · ${l.futures.src}` : "front contract only"),
+        tile("Futures yield", l.fwdYield == null ? "–" : `${l.fwdYield.toFixed(4)}%`, l.bond ? `${l.bond.name}, forward to ${l.swap ? short(l.swap.start) : "delivery"}` : ""),
         tile("Curve invoice spread", bp(ctx.curve), ctx.curve == null ? "needs a futures price and CF" : "curve forward rate − futures-implied yield"));
     }
     const pk = ctx.packages.at(-1);
@@ -440,11 +442,12 @@ function start(contracts, curveData, gp, summary, markets) {
           el("td", {}, l.swap ? `${short(l.swap.start)} → ${short(l.swap.end)}` : "–"),
           el("td", {}, l.swap ? `${l.swap.par.toFixed(3)}%` : "–"),
           el("td", { title: l.futures ? `${l.futures.src}, ${l.futures.date}` : "" }, l.futures ? fmt.n(l.futures.price, 3) : "–"),
+          el("td", { title: "Yield of the deliverable at futures × CF on the swap start date" }, l.fwdYield == null ? "–" : `${l.fwdYield.toFixed(3)}%`),
           el("td", { class: "edit" }, input(`lots${i}`, lots == null ? "–" : fmt.int(lots), !!l.lotDV01, `${l.prod} lots`)),
           el("td", { class: "edit" }, input(`ntl${i}`, ntl == null ? "–" : fmt.int(Math.round(ntl / 1e3) * 1e3), !!l.swap, `${l.prod} swap notional`)),
           el("td", {}, isFinite(dv) ? fmt.ccy(sym, dv) : "–"));
       });
-      const head = ["Leg", "Side", "Deliverable", "Swap", "Curve rate", "Futures", "Lots", `Notional (${sym})`, "DV01"];
+      const head = ["Leg", "Side", "Deliverable", "Swap", "Curve rate", "Futures", "Fut yield", "Lots", `Notional (${sym})`, "DV01"];
       host.replaceChildren(
         el("div", { class: "row", style: { marginBottom: "8px" } }, el("h2", { style: { margin: 0 } }, "Package"),
           el("label", {}, `DV01 (${sym}/bp)`), input("dv01", isFinite(D) ? fmt.int(D) : "–", true, "DV01"),
