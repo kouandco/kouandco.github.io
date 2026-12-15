@@ -684,12 +684,21 @@ def weighted(g, col, weight, floor):
     return (float(np.average(g[col], weights=w)) if w.sum() > 0 else float(g[col].mean())), len(g)
 
 
-def last_kept(g, col, floor):
-    """The day's last print (by time) of `col` after the outlier screen of `weighted`: the closing trade."""
+CLOSE_TRADES = 3   # a day's close: VWAP of its last few good trades
+
+
+def last_kept(g, col, floor, n=CLOSE_TRADES):
+    """The day's closing trades: the last `n` (by time) after the outlier screen of `weighted`, or None."""
     if len(g) >= 3:
         dev = (g[col] - g[col].median()).abs()
         g = g[dev <= max(floor, 8 * dev.median())]
-    return g.sort_values("ts").iloc[-1] if len(g) else None
+    return g.sort_values("ts").tail(n) if len(g) else None
+
+
+def close_vwap(g, col):
+    """Notional-weighted average of `col` over a day's closing trades."""
+    w = g["ntl"].clip(lower=0)
+    return float(np.average(g[col], weights=w)) if w.sum() > 0 else float(g[col].mean())
 
 
 def package_quotes(inv):
@@ -708,9 +717,10 @@ def trade_series(ccy, df):
     SPREAD: traded swap spreads (bp, notional-weighted) of spot trades. USD: swaps maturing with the Treasury on
     the run that day ("10Y on-the-run") or with another Treasury; EUR, GBP: by standard tenor or matched bond.
     INV: invoice swap rates (%, notional-weighted) by futures contract; INVSPREAD: their reported invoice spreads (bp).
-    Closing values (the day's last trade, for the IVSP page): INVCLOSE swap rate; INVSPREADCLOSE invoice spread and
-    FUTYCLOSE futures-implied yield (swap rate − spread, %) of the last trade reporting a spread that is the leg's
-    own (package quotes excluded)."""
+    Closing values for the IVSP page, the notional-weighted average of the day's last CLOSE_TRADES good trades
+    (outliers screened out as for the VWAPs): INVCLOSE swap rate; INVSPREADCLOSE invoice spread and FUTYCLOSE
+    futures-implied yield (swap rate − spread, %) of the last trades reporting a spread that is the leg's own
+    (package quotes excluded)."""
     bonds = {}
     for market in {"USD": ["UST"], "EUR": ["DE", "FR", "IT"]}.get(ccy, []):
         path = DATA / "markets" / f"{market}.json"
@@ -768,13 +778,13 @@ def trade_series(ccy, df):
                     rows.append([day, f"INV|{name} {c}", round(v, 4), n])
                 r = last_kept(x, "rate", 0.05)
                 if r is not None:
-                    rows.append([day, f"INVCLOSE|{name} {c}", round(float(r["rate"]), 4), 1])
+                    rows.append([day, f"INVCLOSE|{name} {c}", round(close_vwap(r, "rate"), 4), len(r)])
             own = inv[inv["sp"].notna() & ~package_quotes(inv)]
             for c, x in own.groupby("fc"):
                 r = last_kept(x, "sp", 3)
                 if r is not None:
-                    rows.append([day, f"INVSPREADCLOSE|{name} {c}", round(float(r["sp"]), 2), 1])
-                    rows.append([day, f"FUTYCLOSE|{name} {c}", round(float(r["rate"] - r["sp"] / 100), 4), 1])
+                    rows.append([day, f"INVSPREADCLOSE|{name} {c}", round(close_vwap(r, "sp"), 2), len(r)])
+                    rows.append([day, f"FUTYCLOSE|{name} {c}", round(close_vwap(r.assign(fy=r["rate"] - r["sp"] / 100), "fy"), 4), len(r)])
     return rows
 
 
