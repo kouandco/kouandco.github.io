@@ -20,16 +20,20 @@ session = requests.Session()
 session.headers.update(UA)
 
 
-def get(url, retries=3, **kw):
+RETRY_WAITS = (5, 15, 30)   # seconds before each retry: rides out a source's brief outage (e.g. HTTP 500)
+
+
+def get(url, retries=len(RETRY_WAITS) + 1, **kw):
+    timeout = kw.pop("timeout", 60)
     for attempt in range(retries):
         try:
-            r = session.get(url, timeout=kw.pop("timeout", 60), **kw)
+            r = session.get(url, timeout=timeout, **kw)
             r.raise_for_status()
             return r
         except requests.RequestException:
             if attempt == retries - 1:
                 raise
-            time.sleep(2 * (attempt + 1))
+            time.sleep(RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)])
 
 
 def write_json(path, obj):
