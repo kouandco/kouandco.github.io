@@ -410,3 +410,80 @@ export function contractSummary(code, contract, market, opts = {}) {
     dv01: futuresDV01(ctd, contract.face),
   };
 }
+
+// ---------------------------------------------------------------- options within the delivery month (UST)
+//
+// The fair price above assumes delivery on the last day. Within the delivery month the short holds two more options:
+//
+// Wildcard. On each intention day while the futures still trades, the invoice price is fixed at the 2pm Chicago
+// settlement, but the short can declare delivery hours later. A basis position hedged with 1/CF bonds per futures
+// is then long (1/CF − 1) bonds against a fixed futures price. Delivering that day pays a × ΔP − B against waiting,
+// with a = |1/CF − 1|, ΔP the CTD's price move after 2pm in the favourable direction (a rally when CF < 1) and
+// B the CTD's gross basis: carry still to come plus CF × the value of the options still left. So each day is a
+// call on ΔP ~ N(0, σ) struck at B / a, σ = DV01 × daily yield vol × √(share of the day's variance after 2pm),
+// valued backward from the last trading day (later days' options raise B and so the strike of earlier ones).
+//
+// End of month. After the last trading day the futures price is fixed and the short, holding the CTD, can still
+// deliver another bond on any day until the last delivery day. Valued as the switch option at the end of that
+// window: E[(P_ctd − F × CF_ctd) − min_j (P_j − F × CF_j)], yields moving along the driver over the window.
+//
+// Values are per 100 futures face (futures price points), undiscounted.
+
+const DAYS_PER_YEAR = 252;
+const day = 864e5;
+
+// Normal (bp) yield vol per trading day of each deliverable along the model's driver(s).
+function dailyVolBp(model, curve) {
+  return model.bonds.map((b) => {
+    if (model.pc) return Math.sqrt(b.load.reduce((a, l, k) => a + (l * (model.pc.vol[k] ?? 0)) ** 2, 0)) / Math.sqrt(DAYS_PER_YEAR);
+    const v = model.anchorT != null ? curve.vol(model.anchorT) : curve.vol(b.t);
+    return (b.beta * v) / Math.sqrt(DAYS_PER_YEAR);
+  });
+}
+
+export function deliveryOptions(model, curve, contract, { afterHours = 0.2, asOf } = {}) {
+  if (!contract.wildcardDays) return null;
+  const { bonds } = model;
+  const c = ctdIndex(model), ctd = bonds[c];
+  const vol = dailyVolBp(model, curve);
+  // End of month: one driver move over the window (PC1 for the PC model), each bond by its own loading.
+  const eomAll = contract.eomDays ?? [];
+  const eomLeft = eomAll.filter((d) => d > asOf).length;
+  let eom = 0;
+  if (eomLeft > 0) {
+    const sq = Math.sqrt(eomLeft);
+    const s = bonds.map((b, i) => (model.pc ? (b.load[0] * (model.pc.vol[0] ?? 0)) / Math.sqrt(DAYS_PER_YEAR) : vol[i]) * sq / 100);
+    const F = ctd.fwdClean / ctd.cf;
+    const n = 400, zMax = 5, h = (2 * zMax) / n;
+    for (let k = 0; k <= n; k++) {
+      const z = -zMax + k * h;
+      const g = bonds.map((b, i) => b.price(b.fwdYield + s[i] * z) - F * b.cf);
+      const w = (k === 0 || k === n ? 1 : k % 2 ? 4 : 2) * phi(z);
+      eom += w * (g[c] - Math.min(...g));
+    }
+    eom *= h / 3;
+  }
+  // Wildcard: backward from the last trading day.
+  const a = Math.abs(1 / ctd.cf - 1);
+  const sigmaP = (sh) => ctd.dv01 * vol[c] * Math.sqrt(sh);
+  const delivery = model.delivery;
+  const carryAt = (d) => (model.T > 0 ? (ctd.carry * Math.max((delivery - new Date(`${d}T00:00:00Z`)) / day / 365.25, 0)) / model.T : 0);
+  const days = contract.wildcardDays.filter((d) => d > asOf);
+  const rows = [];
+  let later = eom;
+  for (const d of [...days].reverse()) {
+    const carry = carryAt(d);
+    const B = Math.max(carry, 0) + ctd.cf * later;
+    const sd = a * sigmaP(afterHours);
+    const k = sd > 0 ? B / sd : Infinity;
+    const value = sd > 0 ? sd * (phi(k) - k * (1 - Phi(k))) : 0;
+    rows.unshift({ date: d, carry, strike: B, sd, prob: sd > 0 ? 1 - Phi(k) : 0, value });
+    later += value;
+  }
+  const wildcard = rows.reduce((s, r) => s + r.value, 0);
+  return {
+    ctd, a, volBp: vol[c], afterHours, eom, eomDays: eomLeft, wildcard, rows,
+    lastTrading: contract.lastTrading, firstIntention: contract.firstIntention,
+    inMonth: asOf >= contract.firstIntention,
+  };
+}

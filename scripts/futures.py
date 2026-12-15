@@ -96,24 +96,50 @@ def ust_eligible(code, term, maturity, first, last):
         return term == 30 and maturity >= add_months(first, 300)
 
 
+def us_holidays(start, end):
+    return {h.date() for h in USFederalHolidayCalendar().holidays(start - timedelta(days=10), end + timedelta(days=10))}
+
+
 def us_business_days(d, n):
-    """`n` US business days after `d` (weekends and federal holidays skipped)."""
-    holidays = {h.date() for h in USFederalHolidayCalendar().holidays(d, d + timedelta(days=n + 10))}
-    while n > 0:
-        d += timedelta(days=1)
+    """`n` US business days after `d` (before it if `n` < 0; weekends and federal holidays skipped)."""
+    holidays = us_holidays(d - timedelta(days=abs(n) * 2 + 10), d + timedelta(days=abs(n) * 2 + 10))
+    step = 1 if n > 0 else -1
+    while n != 0:
+        d += timedelta(days=step)
         if d.weekday() < 5 and d not in holidays:
-            n -= 1
+            n -= step
     return d
 
 
-def build_ust(today):
-    bonds = json.loads((DATA / "markets" / "UST.json").read_text())["bonds"]
-    first = ust_front(today)
-    last = last_business_day(first.year, first.month)
-    out = {}
-    for code, (name, round_months, face, last_rule) in UST_CONTRACTS.items():
-        # TU and FV deliver up to the third business day of the following month.
-        delivery = us_business_days(last, 3) if last_rule == "bd3" else last
+def us_business_range(start, end):
+    """US business days from `start` to `end`, both included."""
+    holidays = us_holidays(start, end)
+    return [str(start + timedelta(days=i)) for i in range((end - start).days + 1)
+            if (start + timedelta(days=i)).weekday() < 5 and start + timedelta(days=i) not in holidays]
+
+
+def ust_schedule(code, first):
+    """CME delivery calendar of the contract delivering in the month starting `first` (US federal holidays):
+    first intention day (the business day before the first business day of the month), last trading day (TU and
+    FV the last business day of the month, the others 7 business days before it) and last delivery day (TU and FV
+    the third business day of the next month, the others the last business day). Wildcard days: intention days
+    while the futures still trades; end-of-month days: those after the last trading day."""
+    last_bd = last_business_day(first.year, first.month)
+    short = UST_CONTRACTS[code][3] == "bd3"
+    first_bd = us_business_days(first - timedelta(days=1), 1)
+    first_intention = us_business_days(first_bd, -1)
+    last_trading = last_bd if short else us_business_days(last_bd, -7)
+    delivery = us_business_days(last_bd, 3) if short else last_bd
+    last_intention = us_business_days(delivery, -1)
+    return {"firstIntention": str(first_intention), "lastTrading": str(last_trading), "delivery": str(delivery),
+            "wildcardDays": us_business_range(first_intention, last_trading),
+            "eomDays": us_business_range(us_business_days(last_trading, 1), last_intention)}
+
+
+def ust_contracts(first, bonds):
+    out, last = {}, last_business_day(first.year, first.month)
+    for code, (name, round_months, face, _) in UST_CONTRACTS.items():
+        sched = ust_schedule(code, first)
         basket = []
         for b in bonds:
             term = int(b["group"][:-1]) if b["group"].endswith("Y") else None
@@ -122,8 +148,18 @@ def build_ust(today):
                 basket.append({"id": b["id"], "name": b["name"], "coupon": b["coupon"], "maturity": b["maturity"],
                                "cf": cme_conversion_factor(b["coupon"], maturity, first, round_months)})
         out[code] = {"market": "UST", "name": name, "expiry": f"{first:%Y-%m}", "firstDelivery": str(first),
-                     "delivery": str(delivery), "face": face, "futures": None, "basket": basket}
+                     "face": face, "futures": None, "basket": basket, **sched}
     return out
+
+
+def build_ust(today):
+    """Front contracts, and those still in their delivery period (first intention day to last delivery day)."""
+    bonds = json.loads((DATA / "markets" / "UST.json").read_text())["bonds"]
+    first = ust_front(today)
+    prev = add_months(first, -3)
+    delivering = {k: c for k, c in ust_contracts(prev, bonds).items()
+                  if parse_date(c["firstIntention"]) <= today <= parse_date(c["delivery"])}
+    return ust_contracts(first, bonds), delivering
 
 
 def daily_basis(trades, cf):
@@ -219,11 +255,14 @@ def build_eurex(today):
 
 def build():
     today = date.today()
-    contracts = {**build_ust(today), **build_eurex(today)}
-    write_json(DATA / "futures.json", {"built": str(today), "contracts": contracts})
+    ust, delivering = build_ust(today)
+    contracts = {**ust, **build_eurex(today)}
+    write_json(DATA / "futures.json", {"built": str(today), "contracts": contracts, "delivering": delivering})
     for code, c in contracts.items():
         fut = list(c["futures"]["vwap"].items())[-1] if c["futures"] else "model"
         print(f"{code:4} {c['expiry']} delivery {c['delivery']}  {len(c['basket'])} deliverables  futures {fut}")
+    for code, c in delivering.items():
+        print(f"{code:4} {c['expiry']} in delivery: last trading {c['lastTrading']}, {len(c['basket'])} deliverables")
 
 
 if __name__ == "__main__":

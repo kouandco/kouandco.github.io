@@ -1,7 +1,7 @@
 import { $, COLORS, dataTable, el, fmt, footnotes, frame, hashParam, loadJSON, MARKETS, plot, segmented, setHash, showError, signClass } from "./common.js";
 import { Phi, couponsBetween, linear, parseDate, phi, pricer, repoAt, yearsBetween } from "./bond.js";
 import { curveEditor } from "./curve-editor.js";
-import { FUTURES_BY_MARKET, anchorMarket, basisUnit, ctdIndex, curveDynamics, evaluate, marketFutures, oaDV01, prepare, sweep, yieldForRatio } from "./futures.js";
+import { FUTURES_BY_MARKET, anchorMarket, basisUnit, ctdIndex, curveDynamics, deliveryOptions, evaluate, marketFutures, oaDV01, prepare, sweep, yieldForRatio } from "./futures.js";
 import { PC_NAMES, PC_SHORT, WINDOWS, loadPCA, pcaWindow, setPcaWindow } from "./pca.js";
 
 // The generic yield each contract's probability analysis is anchored to (fitted-curve point, years): every
@@ -15,7 +15,7 @@ const app = $("#app");
 try {
   const [futures, ...list] = await Promise.all([loadJSON("data/futures.json"), ...MARKETS.map((m) => loadJSON(`data/markets/${m.code}.json`))]);
   // Bond curves anchored to the futures and EFP gross basis (closing yields kept as closeYield).
-  start(futures.contracts, Object.fromEntries(MARKETS.map((m, i) => [m.code, anchorMarket(list[i], futures.contracts)])));
+  start(futures.contracts, Object.fromEntries(MARKETS.map((m, i) => [m.code, anchorMarket(list[i], futures.contracts)])), futures.delivering ?? {});
 } catch (err) {
   showError(app, err);
 }
@@ -57,7 +57,7 @@ function anchorBetas(gp, tA) {
   return out;
 }
 
-function start(contracts, markets) {
+function start(contracts, markets, delivering) {
   const codes = MARKETS.map((m) => m.code);
   const gpCache = {};       // market -> data/gp history (loaded on first use)
   const betaCache = {};     // market|anchor -> {bond id: beta}
@@ -72,6 +72,12 @@ function start(contracts, markets) {
   }
   let mcode = hashParam("m", "UST", codes);
   let ccode = hashParam("c", null, FUTURES_BY_MARKET[mcode]) ?? defaultContract(mcode);
+  // Expiry: the front contract, or (UST, from first intention day to last delivery) the one in its delivery month.
+  let xp = hashParam("x", "front", ["front", "dlv"]);
+  const inDelivery = () => xp === "dlv" && delivering[ccode] ? delivering[ccode] : null;
+  const C = () => inDelivery() ?? contracts[ccode];
+  const ckey = () => (inDelivery() ? `${ccode}|dlv` : ccode);   // key of per-contract user edits
+  let afterHours = 20;         // % of a day's yield variance after the 2pm settlement (wildcard)
   // Scenario driver: the generic yield at the contract's anchor point (one factor, bonds by their beta), or the
   // market's principal components (up to three factors, bonds by their loadings at their maturity).
   let driver = hashParam("d", "gen", ["gen", "pc"]);
@@ -108,8 +114,8 @@ function start(contracts, markets) {
   // The selected contract and its market with the user's added bonds included.
   function current() {
     const market = markets[mcode];
-    const contract = contracts[ccode];
-    const extra = added[ccode] ?? [];
+    const contract = C();
+    const extra = added[ckey()] ?? [];
     return {
       contract: { ...contract, basket: [...contract.basket, ...extra.map(({ id, name, coupon, maturity, cf }) => ({ id, name, coupon, maturity, cf }))] },
       market: { ...market, bonds: [...market.bonds, ...extra.filter((b) => b.custom)] },
@@ -119,7 +125,7 @@ function start(contracts, markets) {
   // Conversion factor of a bond added by hand: CME formula for Treasuries, otherwise Eurex's price per 1 nominal
   // at the notional coupon (4% for the Buxl, 6% otherwise) on the delivery date.
   function conversionFactor(coupon, maturity) {
-    const contract = contracts[ccode];
+    const contract = C();
     const first = parseDate(contract.firstDelivery);
     if (mcode === "UST") return cmeConversionFactor(coupon, parseDate(maturity), first, ["TU", "FV"].includes(ccode) ? 1 : 3);
     const notional = ccode === "UB" ? 4 : 6;
@@ -170,6 +176,7 @@ function start(contracts, markets) {
       el("button", { class: "btn", onclick: () => { nodes[mcode] = freshNodes(markets[mcode]); refreshCurve(); } }, "Reset curve")),
     editorHost, nodesHost, spreadsHost);
   const pcPanel = el("section", { class: "panel" }, pcHost);
+  const deliveryHost = el("section", { class: "panel", style: { marginTop: "10px" } });
   // Results first; the input graphs (repo to delivery, generic curve or PC factors) at the bottom.
   app.append(
     title,
@@ -180,6 +187,7 @@ function start(contracts, markets) {
       el("div", { class: "grid cols-2", style: { alignItems: "start" } },
         el("div", {}, payoff, switchesHost),
         el("div", {}, el("h2", {}, "CTD probability"), probs)), ctdMapHost),
+    deliveryHost,
     el("section", { class: "panel", style: { marginTop: "10px" } },
       el("h2", {}, "Basis payoff at delivery"), basisCtl,
       el("div", { class: "grid cols-2" }, basisLevel, basisCurve), basisNote),
@@ -189,7 +197,7 @@ function start(contracts, markets) {
     el("section", { class: "panel", style: { marginTop: "10px" } },
       el("div", { class: "row", style: { justifyContent: "space-between" } },
         el("h2", {}, "Deliverable basket"),
-        el("button", { class: "btn", onclick: () => { inputs[ccode] = {}; added[ccode] = []; renderAddForm(); recompute(); } }, "Reset bonds")),
+        el("button", { class: "btn", onclick: () => { inputs[ckey()] = {}; added[ckey()] = []; renderAddForm(); recompute(); } }, "Reset bonds")),
       basketHost, addHost, basketNote, anchorHost),
     el("div", { class: "grid cols-2", style: { marginTop: "10px", alignItems: "start" } },
       el("section", { class: "panel" },
@@ -262,7 +270,7 @@ function start(contracts, markets) {
     const ins = {};
     for (const d of contract.basket) {
       if (!byId.has(d.id)) continue;
-      const { beta, ...rest } = inputs[ccode]?.[d.id] ?? {};
+      const { beta, ...rest } = inputs[ckey()]?.[d.id] ?? {};
       const o = P ? rest : { ...rest, beta };     // PC driver: each bond moves by its loadings, not its beta
       if (o.beta === undefined) delete o.beta;
       ins[d.id] = { ...o, y: (o.y ?? byId.get(d.id).yield) + shift(yearsBetween(settle, parseDate(d.maturity))) };
@@ -291,7 +299,7 @@ function start(contracts, markets) {
   }
   function repoBox() {
     const { market, contract } = current();
-    const st = (ctdRepo[ccode] ??= { sn: null, box: null, dlv: null });
+    const st = (ctdRepo[ckey()] ??= { sn: null, box: null, dlv: null });
     const settle = parseDate(market.settle);
     const delivery = parseDate(contract.delivery);
     let box = delivery;
@@ -362,8 +370,8 @@ function start(contracts, markets) {
   }
   let repoInputs = null;
   function setInput(id, patch) {
-    inputs[ccode] ??= {};
-    inputs[ccode][id] = { ...inputs[ccode][id], ...patch };
+    inputs[ckey()] ??= {};
+    inputs[ckey()][id] = { ...inputs[ckey()][id], ...patch };
     recompute();
   }
 
@@ -401,7 +409,8 @@ function start(contracts, markets) {
     const ctdRate = model.bonds.find((b) => b.id === opts.ctdId)?.repo;
     tiles.replaceChildren(
       tile("Contract", `${ccode} ${contract.expiry}`, contract.name),
-      tile("Delivery", contract.delivery, `${days} days from settlement ${market.settle}`),
+      tile("Delivery", contract.delivery, contract.lastTrading
+        ? `last trading ${contract.lastTrading}; ${days} days from settlement ${market.settle}` : `${days} days from settlement ${market.settle}`),
       tile("Repo to delivery", ctdRate == null ? `${model.repo.toFixed(3)}%` : `CTD ${ctdRate.toFixed(3)}%`,
         `others GC ${model.repo.toFixed(3)}% (repo curve proxy)`),
       tile("Futures (market)", mkt ? priceText(mcode, mkt.price) : "n/a",
@@ -421,6 +430,7 @@ function start(contracts, markets) {
     renderCtdMap(model, res);
     renderBasis(model, res, fut, mkt, unit, market.currency, contract);
     renderBasket(model, res, fut, mkt, unit);
+    renderDelivery(model, res, cv, contract, market, unit);
     clearTimeout(sweepTimer);
     sweepTimer = setTimeout(() => renderSweep(contract, market, opts, cv, model, (res.sdG ?? res.sd[ctdIndex(model)]) * 100), 250);
   }
@@ -465,6 +475,50 @@ function start(contracts, markets) {
       model.pc ? "Each point re-solves the model with today's yields shifted along PC1 (every deliverable by its PC1 loading × shift), keeping your factor drift, vol and shifts."
         : "Each point re-solves the model with today's yields shifted (every deliverable by β × shift), keeping your drift, vol and curve edits.",
       "When a CTD switch is likely, the futures DV01 departs from the current CTD's DV01 / CF, so a hedge based on the CTD alone over- or under-hedges."));
+  }
+
+  // ---- options within the delivery month (UST): quality, wildcard and end-of-month, per futures
+  const deliveryTable = dataTable([
+    { key: "date", label: "Wildcard day", left: true, fmt: (r) => r.date },
+    { key: "carry", label: "Carry to delivery", get unit() { return basisUnit(mcode).label; }, fmt: (r) => fmt.n(r.carry * 32, 2) },
+    { key: "strike", label: "CTD gross basis", get unit() { return basisUnit(mcode).label; }, fmt: (r) => fmt.n(r.strike * 32, 2) },
+    { key: "need", label: "Rally needed after 2pm", get unit() { return basisUnit(mcode).label; }, fmt: (r) => fmt.n(r.need * 32, 1) },
+    { key: "sd", label: "σ after 2pm", get unit() { return basisUnit(mcode).label; }, fmt: (r) => fmt.n(r.sdP * 32, 1) },
+    { key: "prob", label: "Exercise", unit: "%", fmt: (r) => fmt.n(r.prob * 100, 1) },
+    { key: "value", label: "Value", get unit() { return basisUnit(mcode).label; }, fmt: (r) => fmt.n(r.value * 32, 3) },
+  ]);
+  deliveryTable.node.classList.remove("tall");
+  function renderDelivery(model, res, cv, contract, market) {
+    // Days still to come: after the bond prices' date, and from today on (today's wildcard lasts into the evening).
+    const yesterday = new Date(Date.now() - 864e5).toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
+    const o = deliveryOptions(model, cv, contract, { afterHours: afterHours / 100, asOf: market.asOf > yesterday ? market.asOf : yesterday });
+    deliveryHost.hidden = !o;
+    if (!o) return;
+    const t32 = (x) => `${fmt.n(x * 32, 2)}/32`;
+    const quality = Math.max(o.ctd.ratio0 - res.fair, 0);
+    const total = quality + o.wildcard + o.eom;
+    const ah = el("input", { type: "number", step: "5", min: "0", max: "100", value: afterHours, "aria-label": "Share of daily variance after 2pm" });
+    ah.addEventListener("change", () => { afterHours = Math.min(Math.max(+ah.value || 0, 0), 100); recompute(); });
+    deliveryTable.update(o.rows.map((r) => ({ ...r, need: r.strike / o.a, sdP: r.sd / o.a })));
+    const status = o.inMonth
+      ? `In its delivery month: ${o.rows.length} wildcard day${o.rows.length === 1 ? "" : "s"} left to last trading ${o.lastTrading}, then ${o.eomDays} end-of-month day${o.eomDays === 1 ? "" : "s"}.`
+      : `Delivery month starts ${o.firstIntention} (first intention day): ${o.rows.length} wildcard days to last trading ${o.lastTrading}, then ${o.eomDays} end-of-month days. Values today with the curve and vol as now.`;
+    deliveryHost.replaceChildren(
+      el("div", { class: "row", style: { justifyContent: "space-between" } },
+        el("h2", {}, `Delivery options: ${o.ctd.name} (CTD)`),
+        el("label", { class: "small" }, "Share of daily variance after 2pm % ", ah)),
+      el("div", { class: "tiles" },
+        tile("Quality (switch)", t32(quality), "CTD forward P/CF − fair futures"),
+        tile("Wildcard", t32(o.wildcard), `${o.rows.length} days, tail 1/CF − 1 = ${fmt.n(o.a, 3)}`),
+        tile("End of month", t32(o.eom), `${o.eomDays} days after last trading`),
+        tile("All delivery options", t32(total), "per futures, undiscounted"),
+        tile("Fair futures incl. all", priceText(mcode, res.fair - o.wildcard - o.eom), `model fair ${priceText(mcode, res.fair)} less wildcard and end of month`)),
+      el("div", { class: "note" }, status),
+      o.rows.length ? deliveryTable.node : "",
+      footnotes(
+        `Wildcard: on each intention day the invoice price is fixed at the 2pm Chicago settlement, but delivery can be declared hours later. A basis position (1/CF CTD per futures) is then long the tail of ${fmt.n(o.a, 3)} bonds against a fixed price, so delivering early pays if the CTD rallies after 2pm by more than its gross basis / tail. The gross basis is the carry still to come plus CF × the later days' wildcard and the end-of-month option.`,
+        `σ after 2pm: CTD DV01 × its vol (${fmt.n(o.volBp, 1)}bp/day from the ${model.pc ? "PC factors" : "generic curve"}) × √${afterHours}% × tail. Switches to another bond after 2pm are not included.`,
+        "End of month: after the last trading day the futures price is fixed; the value of delivering the cheapest bond at the end of the window instead of today's CTD, with yields moving along the driver."));
   }
 
   function tile(k, v, n) {
@@ -658,12 +712,12 @@ function start(contracts, markets) {
     { key: "close", label: "Close yield", unit: "%", fmt: (r) => (r.closeYield == null ? "–" : r.closeYield.toFixed(3)), value: (r) => r.closeYield,
       title: "Closing yield before the futures anchor" },
     { key: "y", label: "Yield", unit: "%", title: "Anchored to the futures and EFP basis; edit to override",
-      edit: { get: (r) => r.y.toFixed(4), set: (r, v) => setInput(r.id, { y: clampYield(v, r.y) - r.shift }), changed: (r) => inputs[ccode]?.[r.id]?.y != null } },
+      edit: { get: (r) => r.y.toFixed(4), set: (r, v) => setInput(r.id, { y: clampYield(v, r.y) - r.shift }), changed: (r) => inputs[ckey()]?.[r.id]?.y != null } },
     { key: "beta", label: "β to generic", hide: () => !!last?.model.pc,
-      edit: { get: (r) => r.beta.toFixed(2), set: (r, v) => setInput(r.id, { beta: +v }), changed: (r) => inputs[ccode]?.[r.id]?.beta != null } },
+      edit: { get: (r) => r.beta.toFixed(2), set: (r, v) => setInput(r.id, { beta: +v }), changed: (r) => inputs[ckey()]?.[r.id]?.beta != null } },
     { key: "load", label: "PC loadings", hide: () => !last?.model.pc, fmt: (r) => r.load.map((x) => fmt.s(x, 2)).join(" / "), value: (r) => r.load[0],
       title: "The bond's loading on each factor at its maturity (PC1 / PC2 / PC3): its yield moves by Σ loading × factor move" },
-    { key: "cf", label: "CF", edit: { get: (r) => r.cf.toFixed(4), set: (r, v) => setInput(r.id, { cf: +v }), changed: (r) => inputs[ccode]?.[r.id]?.cf != null } },
+    { key: "cf", label: "CF", edit: { get: (r) => r.cf.toFixed(4), set: (r, v) => setInput(r.id, { cf: +v }), changed: (r) => inputs[ckey()]?.[r.id]?.cf != null } },
     { key: "fy", label: "Fwd yield", unit: "%", fmt: (r) => r.fwdYield.toFixed(3), value: (r) => r.fwdYield },
     { key: "ratio", label: "P/CF at delivery", edit: { get: (r) => r.ratio0.toFixed(4), set: (r, v) => {
       const y = yieldForRatio(last.model, markets[mcode], r.id, +v);
@@ -690,10 +744,10 @@ function start(contracts, markets) {
     const shift = todayShift();
     const c = ctdIndex(model);
     basketTable.node.classList.toggle("tall", model.bonds.length > 15);
-    const extra = new Set((added[ccode] ?? []).map((a) => a.id));
+    const extra = new Set((added[ckey()] ?? []).map((a) => a.id));
     const market = markets[mcode];
     const close = new Map(market.bonds.map((b) => [b.id, b.closeYield ?? b.yield]));
-    const contract = contracts[ccode];
+    const contract = C();
     const efpDate = market.anchor?.dates[contract.product];
     // Implied repo rate: buy the bond today (dirty), deliver it at futures × CF + accrued, coupons in between
     // reinvested at the same rate; money-market act/360.
@@ -872,22 +926,22 @@ function start(contracts, markets) {
 
   // ---- adding bonds to the basket
   function addBond(bond) {
-    (added[ccode] ??= []).push(bond);
+    (added[ckey()] ??= []).push(bond);
     renderAddForm();
     editor.update(points(), background());
     recompute();
   }
   function removeBond(id) {
-    added[ccode] = (added[ccode] ?? []).filter((b) => b.id !== id);
-    if (inputs[ccode]) delete inputs[ccode][id];
+    added[ckey()] = (added[ckey()] ?? []).filter((b) => b.id !== id);
+    if (inputs[ckey()]) delete inputs[ckey()][id];
     renderAddForm();
     editor.update(points(), background());
     recompute();
   }
   function renderAddForm() {
     const market = markets[mcode];
-    const contract = contracts[ccode];
-    const inBasket = new Set([...contract.basket, ...(added[ccode] ?? [])].map((b) => b.id));
+    const contract = C();
+    const inBasket = new Set([...contract.basket, ...(added[ckey()] ?? [])].map((b) => b.id));
     const pick = el("select", { "aria-label": "Bond to add" },
       el("option", { value: "" }, "choose a bond…"),
       market.bonds.filter((b) => !inBasket.has(b.id) && b.maturity > contract.delivery).sort((a, b) => a.maturity.localeCompare(b.maturity))
@@ -909,7 +963,7 @@ function start(contracts, markets) {
       const coupon = parseFloat(f.coupon.value), y = parseFloat(f.yield.value), maturity = f.maturity.value;
       if (!isFinite(coupon) || !isFinite(y) || !maturity) { status.textContent = "Coupon, maturity and yield are required."; return; }
       if (maturity <= contract.delivery) { status.textContent = `Maturity must be after delivery (${contract.delivery}).`; return; }
-      const n = (added[ccode] ?? []).filter((b) => b.custom).length + 1;
+      const n = (added[ckey()] ?? []).filter((b) => b.custom).length + 1;
       const cf = parseFloat(f.cf.value);
       addBond({ id: `CUSTOM-${ccode}-${n}`, name: f.name.value.trim() || `Custom ${coupon} ${maturity}`, coupon, maturity,
         cf: isFinite(cf) && cf > 0 ? cf : conversionFactor(coupon, maturity), yield: clampYield(y, 4), beta: parseFloat(f.beta.value) || 1, custom: true });
@@ -933,16 +987,28 @@ function start(contracts, markets) {
     recompute();
   }
   function renderContracts() {
-    contractTabs.replaceChildren(segmented(FUTURES_BY_MARKET[mcode].map((k) => ({ code: k, label: `${k} (${expiryLabel(contracts[k].expiry)})` })), ccode, (k) => {
-      ccode = k;
-      setHash({ m: mcode, c: ccode });
+    const dl = delivering[ccode];
+    if (!dl && xp === "dlv") xp = "front";
+    const expiry = dl ? segmented([{ code: "front", label: expiryLabel(contracts[ccode].expiry) },
+      { code: "dlv", label: `${expiryLabel(dl.expiry)} · delivery month` }], xp, (v) => {
+      xp = v;
+      setHash({ x: xp });
       renderAddForm();
       editor.update(points(), background());
       recompute();
-    }));
+    }) : "";
+    contractTabs.replaceChildren(expiryWrap(segmented(FUTURES_BY_MARKET[mcode].map((k) => ({ code: k, label: `${k} (${expiryLabel(contracts[k].expiry)})` })), ccode, (k) => {
+      ccode = k;
+      setHash({ m: mcode, c: ccode });
+      renderContracts();
+      renderAddForm();
+      editor.update(points(), background());
+      recompute();
+    }), expiry));
   }
+  const expiryWrap = (...xs) => el("div", { class: "row" }, ...xs);
   marketTabs.append(segmented(MARKETS, mcode, selectMarket));
-  setHash({ m: mcode, c: ccode, d: driver, u: units });
+  setHash({ m: mcode, c: ccode, d: driver, u: units, x: xp });
   applyDriver();
   renderContracts();
   renderNodes();
@@ -995,6 +1061,8 @@ function methodNote() {
         + "Those bonds take the implied yield; other bonds and the generic curve points move by the lot-weighted shift of each contract, interpolated by maturity and flat beyond. "
         + "Gross basis is then the EURX VWAP for traded bonds, and net basis = gross basis − carry is the output. The Bond Monitor uses the same net basis."),
       el("li", {}, "Basis payoff: P&L to delivery of long bond (financed at its repo) and short CF futures per 100 nominal, at today's market futures price (model fair price when there is none). At delivery the futures equals the lowest P/CF, so the position is worth CF × (P/CF − min P/CF) and costs today's net basis. Expected P&L = CF × (futures − fair futures), so a futures trading rich to fair makes the long basis cheap."),
+      el("li", {}, "Delivery options (UST): the quality (switch) option is the CTD's forward P/CF less the fair futures. The wildcard is valued as a call per intention day before the last trading day on the CTD's price move after the 2pm settlement (normal, a set share of the day's variance), struck at its gross basis over the tail 1/CF − 1, backward from the last trading day. "
+        + "End of month: the switch option over the days after the last trading day with the futures price fixed. Calendar: CME rules with US federal holidays. In the delivery month the page also offers that contract, with CME conversion factors for the current bonds."),
       el("li", {}, "β to generic: regression of each bond's daily yield change on the generic (fitted-curve) yield's change at the anchor point over the last 3 months, clipped to 0.3–2; editable per bond."),
       el("li", {}, "PC factors driver: instead of one generic yield, up to three principal components of the market's curve (level, slope, curvature; PCA page) drive the deliverables. "
         + "Each bond's yield at delivery = its forward yield + Σ its loading at its maturity × the factor's move (drift × T + vol × √T × z, the factors independent). "
