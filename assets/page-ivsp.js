@@ -401,7 +401,6 @@ function start(contracts, curveData, close, summary, markets) {
     const pk = ctx.packages.at(-1);
     return el("div", { class: "tiles" },
       tile(`${ctx.name}`, bp(ctx.latest), "from each leg's latest spread"),
-      tile("Curve level", bp(ctx.curve), ctx.curve == null ? "needs futures prices and CFs" : "from each leg's curve invoice spread"),
       tile("Last package trade", pk ? (pk.sp != null ? bp(pk.sp) : `${fmt.s(pk.rateBp, 2)} bp`) : "–",
         pk ? `${dayLabel(pk.day)} ${pk.time}${pk.sp != null ? "" : pk.quoted != null ? ` · quoted ${pk.quoted.toFixed(2)} · swap rates` : " · swap rates only"}` : "none in range"),
       ...L.map((l) => tile(`${l.prod} ${monYY(ctx.x)}`, bp(l.latest?.value), l.latest ? l.latest.note : "no reported spread")));
