@@ -1,7 +1,7 @@
-import { $, COLORS, el, fmt, footnotes, frame, heat, MARKETS, plot, segmented, showError } from "./common.js";
+import { $, COLORS, el, fmt, footnotes, frame, heat, loadJSON, MARKETS, plot, segmented, showError } from "./common.js";
 import { ASW_INDEX, IRS_TENORS, KR, SIDES, SWAP_INDEX, TYPES, krWeights, legNow, loadUniverse } from "./positions.js";
 import { tradeBuilder } from "./tradebuilder.js";
-import { CURVES, PC_NAMES, PC_SHORT, WINDOWS, loadPCA, pcaWindow, setPcaWindow } from "./pca.js";
+import { CURVES, PC_NAMES, PC_SHORT, WINDOWS, loadPCA, pca, pcaWindow, setPcaWindow } from "./pca.js";
 
 frame("BLOT");
 const app = $("#app");
@@ -106,6 +106,7 @@ const posBox = el("div"), tiles = el("div", { class: "tiles" });
 const tables = { curves: el("div"), basis: el("div") };
 const chart = el("div", { class: "plot" });
 const hedgeBox = el("div");
+const aswBox = el("div");
 const hedge = { mode: "irs", ccy: null, index: {} };   // hedge panel: instruments, currency, IRS index per currency
 
 app.append(
@@ -118,6 +119,7 @@ app.append(
     el("section", { class: "panel" }, el("h2", {}, "Futures basis risk: ΔV for +1 tick"), tables.basis),
     el("section", { class: "panel" }, el("h2", {}, "Curve risk by bucket"), chart)),
   el("section", { class: "panel", style: { marginTop: "10px" } }, el("h2", {}, "Hedge suggestion"), hedgeBox),
+  el("section", { class: "panel", style: { marginTop: "10px" } }, el("h2", {}, "ASW hedge: invoice spreads"), aswBox),
   methodNote());
 
 loadUniverse().then((u) => { U = u; book = load() ?? sample(); render(); }).catch((e) => showError(app, e));
@@ -356,6 +358,7 @@ function render() {
   plot(chart, series.map(([name, r], i) => ({ x: BK.labels, y: r.kr, type: "bar", name: `${name} (${r.ccy})`, marker: { color: COLORS[i % COLORS.length] } })),
     { barmode: "group", yaxis: { title: { text: "ΔV for +1bp (each in its currency)" } }, legend: { orientation: "h", y: -0.15 } }, 440);
   renderHedge(pos, B, { govt, swap, asw, basis }, BK);   // on the same buckets as the table
+  renderAswHedge(pos, B);
 }
 
 // ---------------------------------------------------------------- hedge suggestion
@@ -521,6 +524,201 @@ function renderHedge(pos, B, risk, BK) {
         : "Futures: lots from a least-squares fit on the buckets, each contract's risk at its CTD's maturity (DV01 per lot = CTD DV01 / CF), rounded to whole lots.",
       "The whole risk is hedged in one go: what is left cannot be reduced with these instruments, so a second run suggests nothing.",
       hedge.mode === "irs" ? "Hedging bonds with IRS leaves ASW risk: the bonds' spread to swaps is no longer offset." : "Futures add gross basis risk: +1 tick lowers each contract by tick / CF."));
+}
+
+// ---------------------------------------------------------------- ASW hedge with invoice spreads
+
+// The portfolio's ASW risk hedged with invoice spreads on the principal components of the ASW curve. The ASW curve
+// is the government curve − the swap curve at each key tenor, daily (UST − SOFR; Bund − 6M Euribor), from the PCA
+// page's files; its daily changes give PC1–3 (level, slope, curvature) over the PCA window. A position's ASW risk by
+// key rate maps onto the factors, and the invoice spreads picked are sized for the smallest 1-day variance of the
+// factors hedged (each weighted by its daily vol): exact once there are as many picks as factors.
+// Invoice spread: futures against a swap from delivery to the CTD's maturity, the same DV01; long = buy the futures,
+// pay fixed. "A–B": long B's invoice spread, short A's.
+const ASW_MARKET = { "$": "UST", "€": "DE" };
+const ASW_CURVES = { UST: ["UST", "SOFR", "UST − SOFR"], DE: ["DE", "EUR6M", "Bund − 6M Euribor"] };
+const aswHedge = { ccy: null, k: Number(stored("blotAswK", "3", ["1", "2", "3"])),
+  picks: (() => { try { return JSON.parse(localStorage.getItem("blotAswPicks2")) ?? {}; } catch { return {}; } })() };
+const keepPicks = () => { try { localStorage.setItem("blotAswPicks2", JSON.stringify(aswHedge.picks)); } catch { /* storage unavailable */ } };
+const ASW_PCAS = {};   // market|window -> PCA of the ASW curve, null while loading, false if unavailable
+function aswPca(mkt) {
+  const key = `${mkt}|${pcWin}`;
+  if (ASW_PCAS[key] === undefined) {
+    ASW_PCAS[key] = null;
+    const [g, w] = ASW_CURVES[mkt];
+    Promise.all([loadJSON(`data/pca/${g}.json`), loadJSON(`data/pca/${w}.json`)]).then(([G, W]) => {
+      const at = new Map(W.dates.map((d, i) => [d, W.yields[i]]));
+      const dates = G.dates.filter((d) => at.has(d));
+      const gi = new Map(G.dates.map((d, i) => [d, i]));
+      ASW_PCAS[key] = pca({ market: `${mkt} ASW`, kind: "asw", tenors: G.tenors, clip: W.clip ?? 5, dates,
+        yields: dates.map((d) => G.yields[gi.get(d)].map((y, j) => y - at.get(d)[j])) }, pcWin);
+      render();
+    }).catch((e) => { console.warn("ASW PCA unavailable", e); ASW_PCAS[key] = false; render(); });
+  }
+  return ASW_PCAS[key];
+}
+
+// The legs of `units` of a structure (units: DV01 per leg in the currency per bp; sign = long / short).
+function invoiceLegs(struct, units, ix) {
+  return struct.legs.flatMap(({ code, w }) => {
+    const f = U.futs[code], side = Math.sign(w * units), qty = Math.abs(w * units);
+    return [
+      { type: "fut", id: code, side, qtyMode: "dv01", qty },
+      { type: "irs", id: ix, start: U.contracts[code].delivery, maturity: f.ctd.maturity, side: -side, qtyMode: "dv01", qty },
+    ];
+  });
+}
+
+// Contracts of a currency in CTD maturity order; outrights and every spread between two of them.
+function aswStructures(ccy) {
+  const cs = (HEDGE_FUTS[ccy] ?? []).filter((c) => U.futs[c] && U.contracts[c]?.delivery).sort((a, b) => U.futs[a].t - U.futs[b].t);
+  const out = cs.map((c) => ({ code: c, label: c, legs: [{ code: c, w: 1 }] }));
+  cs.forEach((a, i) => cs.slice(i + 1).forEach((b) => out.push({ code: `${a}-${b}`, label: `${a}–${b}`, legs: [{ code: a, w: -1 }, { code: b, w: 1 }] })));
+  return { cs, structs: out };
+}
+
+// Default hedge: the spread one contract wider either side of the contracts held as futures (TY and UXY held:
+// FV–US); at the ends of the curve, the nearest contracts not held.
+function defaultPicks(cs, pos) {
+  const held = cs.map((c, i) => (pos.some((p) => p.leg.type === "fut" && !p.leg.off && p.leg.id === c) ? i : -1)).filter((i) => i >= 0);
+  if (!held.length) return cs.length > 2 ? [`${cs[1]}-${cs[cs.length - 2]}`] : [];
+  const free = cs.map((_, i) => i).filter((i) => !held.includes(i));
+  const lo = Math.min(...held), hi = Math.max(...held);
+  let a = free.filter((i) => i < lo).at(-1), b = free.find((i) => i > hi);
+  if (a == null) a = free.filter((i) => i !== b).sort((x, y) => Math.abs(x - lo) - Math.abs(y - lo))[0];
+  if (b == null) b = free.filter((i) => i !== a).sort((x, y) => Math.abs(x - hi) - Math.abs(y - hi))[0];
+  if (a == null || b == null) return [];
+  const [x, y] = [a, b].sort((p, q) => p - q);
+  return [`${cs[x]}-${cs[y]}`];
+}
+
+
+function renderAswHedge(pos, B) {
+  // ASW must be one of the two curves: Govt + IRS implies it, so the risk is taken on Govt + ASW there.
+  const BA = B.implied === "asw" ? BASES[0] : B;
+  const KRB = bucketing("kr");
+  const risk = riskOf(pos, BA, KRB);
+  const ccys = [...new Set(Object.values(risk.asw).map((r) => r.ccy))].filter((c) => ASW_MARKET[c] && risk.asw[ASW_MARKET[c]]?.kr.some((x) => Math.abs(x) >= 1));
+  if (!ccys.length) { aswBox.replaceChildren(el("p", { class: "muted" }, "No UST or Bund ASW risk to hedge.")); return; }
+  if (!ccys.includes(aswHedge.ccy)) aswHedge.ccy = ccys[0];
+  const ccy = aswHedge.ccy, mkt = ASW_MARKET[ccy];
+  const ix = hedge.index[ccy] ?? HEDGE_INDEX[ccy][0];
+  const zero = () => KR.map(() => 0);
+  const R = risk.asw[mkt]?.kr ?? zero();
+  const { cs, structs } = aswStructures(ccy);
+  const picked = new Set(aswHedge.picks[ccy] ?? defaultPicks(cs, pos));
+  const togglePick = (code) => { picked.has(code) ? picked.delete(code) : picked.add(code); aswHedge.picks[ccy] = [...picked]; keepPicks(); render(); };
+
+  const P = aswPca(mkt);
+  if (!P) { aswBox.replaceChildren(el("p", { class: "muted" }, P === false ? "The ASW PCA could not be loaded." : "Loading the ASW PCA…")); return; }
+  const K = aswHedge.k;
+  // Exposure to each factor: ΔV for +1 unit of factor k (the tenor that moves most moves 1bp) = Σ key-rate ΔV ×
+  // loading at that key rate. The PCA tenors are the key rates, so this is exact.
+  const factorsOf = (kr) => [0, 1, 2].map((k) => kr.reduce((a, x, j) => a + x * P.at(k, KR[j]), 0));
+  const F = factorsOf(R);
+  const vol = P.volDay;                       // 1-day 1 sd of each factor, in units
+  const sigma = (f) => Math.sqrt(f.reduce((a, x, k) => a + (x * vol[k]) ** 2, 0));
+
+  // Factor exposure per unit of DV01 per leg, from the legs at 1mm DV01 (lot rounding does not distort it).
+  const SCALE = 1e6;
+  const expo = (st) => {
+    const kr = riskOf(invoiceLegs(st, SCALE, ix).map((leg) => ({ leg, now: legNow(U, leg) })), BA, KRB).asw[mkt]?.kr ?? zero();
+    return factorsOf(kr).map((x) => x / SCALE);
+  };
+  const cands = structs.filter((s) => picked.has(s.code)).map((s) => ({ ...s, f: expo(s) }));
+  // Sizes n minimising the sum of the absolute 1-day vols of the factors hedged: Σ_{k<K} vol_k |F_k + Σ_i n_i f_ik|
+  // (ΔV per unit of factor k × its 1-day 1 sd, in money). A least-absolute fit has a best solution where some factors are offset exactly, so
+  // every set of factors to zero is tried (the smallest sizes that do it), with no hedge as well; the lowest absolute
+  // total wins, and among equals the smallest sizes.
+  let n = cands.map(() => 0);
+  if (cands.length) {
+    const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
+    const total = (sz) => F.slice(0, K).reduce((a, x, k) => a + vol[k] * Math.abs(x + cands.reduce((b, c, i) => b + sz[i] * c.f[k], 0)), 0);
+    const size2 = (sz) => sz.reduce((a, x) => a + x * x, 0);
+    let best = { n, abs: total(n), sz: 0 };
+    const subsets = [];
+    for (let mask = 1; mask < 1 << K; mask++) subsets.push([0, 1, 2].filter((k) => k < K && mask & (1 << k)));
+    for (const S of subsets) {
+      if (S.length > cands.length) continue;
+      // Smallest sizes with Σ_i n_i f_ik = −F_k for k in S: n = Gᵀ y, (G Gᵀ) y = −F_S, G = the picks' exposures to S.
+      const rows = S.map((k) => cands.map((c) => c.f[k]));
+      const eps = 1e-12 * Math.max(...rows.map((r) => dot(r, r)), 1e-30);
+      const y = gauss(rows.map((ri, a) => rows.map((rj, b) => dot(ri, rj) + (a === b ? eps : 0))), S.map((k) => -F[k]));
+      const sz = cands.map((_, i) => rows.reduce((a, r, t) => a + r[i] * y[t], 0));
+      if (sz.some((x) => !isFinite(x))) continue;
+      const abs = total(sz);
+      if (abs < best.abs - 1e-6 * (best.abs + 1) || (Math.abs(abs - best.abs) <= 1e-6 * (best.abs + 1) && size2(sz) < best.sz)) best = { n: sz, abs, sz: size2(sz) };
+    }
+    n = best.n;
+  }
+  const used = cands.map((c, i) => ({ ...c, n: Math.round(n[i] / 1e3) * 1e3 })).filter((c) => c.n);   // DV01 per leg, to 1k
+  const legs = used.flatMap((c) => invoiceLegs(c, c.n, ix));
+  const after = riskOf([...pos, ...legs.map((leg) => ({ leg, now: legNow(U, leg) }))], BA, KRB);
+  const left = after.asw[mkt]?.kr ?? zero();
+  const FL = factorsOf(left);
+  const ratesNow = ratesVector(risk, ccy, KR.length), ratesAfter = ratesVector(after, ccy, KR.length);
+  const tot = (v) => v.reduce((a, x) => a + x, 0);
+
+  const chips = (filter, title) => el("div", { class: "row", style: { gap: "4px", flexWrap: "wrap" } },
+    el("span", { class: "muted small", style: { minWidth: "5em" } }, title),
+    ...structs.filter(filter).map((s) => el("button", { class: picked.has(s.code) ? "btn on" : "btn", "aria-pressed": String(picked.has(s.code)),
+      title: s.legs.length === 1 ? `${s.code} invoice spread (level and slope)` : `${s.label}: long ${s.legs[1].code} invoice, short ${s.legs[0].code} (slope only)`,
+      onclick: () => togglePick(s.code) }, s.label)));
+  const controls = el("div", { class: "stack", style: { gap: "4px", marginBottom: "8px" } },
+    el("div", { class: "row", style: { gap: "12px", flexWrap: "wrap" } },
+      ccys.length > 1 ? segmented(ccys.map((c) => ({ code: c, label: c })), ccy, (c) => { aswHedge.ccy = c; render(); }) : el("span", { class: "amber" }, ccy),
+      el("span", { class: "muted small" }, `${MARKETS.find((m) => m.code === mkt)?.label ?? mkt} ASW · swaps ${ix}`),
+      el("span", { class: "row", style: { gap: "4px" } }, el("span", { class: "muted small" }, "Hedge"),
+        segmented([{ code: "1", label: "PC1" }, { code: "2", label: "PC1–2" }, { code: "3", label: "PC1–3" }], String(K), (v) => { aswHedge.k = +v; keep("blotAswK", v); render(); })),
+      el("span", { class: "row", style: { gap: "4px" } }, el("span", { class: "muted small" }, "PCA window"),
+        segmented(WINDOWS.map((w) => ({ code: w.code, label: w.label })), pcWin, (v) => { pcWin = v; setPcaWindow(v); render(); })),
+      el("button", { class: "btn", title: "Back to the default: the spread one contract wider either side of the contracts held", onclick: () => { delete aswHedge.picks[ccy]; keepPicks(); render(); } }, "Reset")),
+    chips((s) => s.legs.length === 2, "Spreads"),
+    chips((s) => s.legs.length === 1, "Outrights"));
+
+  const legText = (c) => c.legs.map(({ code, w }) => `${w * c.n > 0 ? "buy" : "sell"} ${code} · ${w * c.n > 0 ? "pay" : "rec."}`).join(", ");
+  const yrs = (code) => U.futs[code].t.toFixed(1);
+  const table = el("div", { class: "table-wrap" }, el("table", { class: "compact" },
+    el("thead", {}, el("tr", {}, ["Invoice spread", "Side", "DV01 per leg", "Legs", "CTD years"].map((h, i) => el("th", { class: i === 2 ? "" : "l" }, h)))),
+    el("tbody", {}, used.length ? used.map((c) => el("tr", {},
+      el("td", { class: "l" }, c.label), el("td", { class: `l ${c.n > 0 ? "pos" : "neg"}` }, c.n > 0 ? "Long" : "Short"),
+      el("td", {}, fmt.ccy(ccy, Math.abs(c.n))), el("td", { class: "l small" }, legText(c)),
+      el("td", { class: "l small" }, c.legs.map(({ code }) => `${code} ${yrs(code)}`).join(" · "))))
+      : el("tr", {}, el("td", { class: "l muted", colspan: 5 }, cands.length ? "Nothing to hedge at this size with these." : "Switch on at least one invoice spread above.")))));
+  const val = (v, bold) => el("td", { class: Math.abs(v) < 0.5 ? "" : v > 0 ? "pos" : "neg", style: bold ? { fontWeight: "600" } : null }, Math.abs(v) < 0.5 ? "·" : fmt.ccy(ccy, v));
+  const line = (label, now, aft, { bold = false, title = null } = {}) => el("tr", bold ? { style: { borderTop: "1px solid #3a3a3a" } } : {},
+    el("td", { class: "l", title }, bold ? el("b", {}, label) : label), val(now, bold), val(aft - now, bold), val(aft, bold));
+  const section = (t) => el("tr", {}, el("td", { class: "l amber", colspan: 4, style: { paddingTop: "8px" } }, t));
+  const riskTable = el("div", { class: "table-wrap" }, el("table", { class: "compact" },
+    el("thead", {}, el("tr", {}, ["", "Current", "Hedge", "Remaining"].map((h, i) => el("th", { class: i ? "" : "l" }, h)))),
+    el("tbody", {},
+      section(`ASW PCA (${ASW_CURVES[mkt][2]}, ${P.from} to ${P.to}): ΔV for +1 unit of each factor`),
+      PC_NAMES.map((name, k) => {
+        const r = line(`${name}${k < K ? "" : " (not hedged)"}`, F[k], FL[k], { title: `${(P.explained[k] * 100).toFixed(0)}% of the variance; 1-day 1σ ${vol[k].toFixed(2)} units` });
+        r.children[0].append(el("span", { class: "muted small" }, ` ${(P.explained[k] * 100).toFixed(0)}% · σ ${vol[k].toFixed(2)} · 1-day vol ${fmt.ccy(ccy, Math.abs(F[k] * vol[k]))} → ${fmt.ccy(ccy, Math.abs(FL[k] * vol[k]))}`));
+        return r;
+      }),
+      (() => { const absVol = (f) => f.slice(0, K).reduce((a, x, k) => a + Math.abs(x * vol[k]), 0);
+        const r = line(`Σ |1-day vol| of ${K === 1 ? "PC1" : `PC1–${K}`}`, absVol(F), absVol(FL), { bold: true, title: "Each factor hedged: |ΔV per unit × its 1-day 1σ|, summed. What the hedge minimises" });
+        r.children[2].replaceChildren(""); return r; })(),
+      (() => { const r = line("1-day 1σ (PC1–3)", sigma(F), sigma(FL)); r.children[2].replaceChildren(""); return r; })(),
+      section("ASW by key rate: what the three factors do not explain"),
+      KR.map((k, i) => line(`${k}Y`, R[i], left[i])),
+      section("Rates: ΔV for +1bp parallel"),
+      line("Rates +1bp", tot(ratesNow), tot(ratesAfter)))));
+  const add = el("button", { class: "btn", disabled: legs.length ? null : true, onclick: () => {
+    const trade = uniqueTrade(`ASW hedge ${ccy} (${used.map((c) => c.label).join(", ")})`);
+    book.push(...legs.map((l) => ({ ...l, trade })));
+    render();
+  } }, "Add hedge to portfolio");
+  aswBox.replaceChildren(controls,
+    el("div", { class: "grid cols-2", style: { alignItems: "start" } },
+      el("div", {}, el("h2", {}, "Suggested invoice spreads"), table, el("div", { class: "row", style: { marginTop: "6px" } }, add)),
+      el("div", {}, el("h2", {}, "ASW risk: current, hedge, remaining"), riskTable)),
+    footnotes(
+      `ASW curve: ${ASW_CURVES[mkt][2]} at each key tenor, daily (the PCA page's fitted government curve and DTCC par swap VWAPs); PCA of its daily changes over the window chosen (shared with the PCA page). One unit of a factor moves the tenor that moves most by 1bp.`,
+      `Sizes: the smallest sum of the absolute 1-day vols of the factors hedged (${K === 1 ? "PC1" : `PC1–${K}`}), Σ |ΔV per unit × the factor's 1-day 1σ|; every set of factors to offset exactly is tried and the lowest sum kept, among equals the smallest sizes. Exact with as many invoice spreads as factors. Rounded to 1k DV01 per leg.`,
+      `ASW on ${BA.label}${BA !== B ? " (Govt + IRS implies ASW, so it is measured on Govt + ASW here)" : ""}. Key-rate rows: the risk left by maturity, what a move outside the three factors would hit. Futures are rounded to whole lots when added (a small rate risk is left); the hedge adds futures gross basis risk.`));
 }
 
 // One table, maturities down the side: a column per curve, grouped into government yield, swap and ASW, then

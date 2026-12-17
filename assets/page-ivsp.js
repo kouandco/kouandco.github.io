@@ -26,12 +26,16 @@ const FIXINGS = {
 };
 const SOURCES = { USD: [{ code: "dtcc", label: "DTCC" }], EUR: [{ code: "eurex", label: "Eurex EFS" }, { code: "dtcc", label: "DTCC" }] };
 const SYMBOL = { USD: "$", EUR: "€" };
+// DTCC history: the spread measured as swap rate − the forward yield of the bond the swap ends with (every trade),
+// or the invoice spread DTCC reports (about one trade in ten).
+const WINDOWS = [1, 3, 5, 10];   // VWAP over this many report days (1: daily)
+const SPREAD_BASES = [{ code: "fwd", label: "Rate − bond fwd yield" }, { code: "rep", label: "Reported" }];
 const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DTCC_DAYS = { out: 10, spr: 22, fly: 22 };   // DTCC trade files loaded (structures: more, to find package trades);
                                                   // the daily history comes from the GP file
 const MATCH_DAYS = 45;    // a swap matches a deliverable if it ends within this many days of the bond's maturity
-const CLOSE_TRADES = 3;   // a day's close: average of its last few good trades (as scripts/dtcc.py)
-const STALE = 5;          // DTCC structure history: a leg's daily spread is carried for at most this many report days
+const BIDASK_KEY = "ivsp-bidask-vol";
+const QUOTES_KEY = "ivsp-quotes";   // typed bid / mid / ask per structure, kept in the browser // suggested bid / ask settings, kept in the browser
 const MAX_ROWS = 300;     // latest trades listed
 
 const monYY = (x) => `${MON[+x.slice(5, 7) - 1]}-${x.slice(2, 4)}`;                  // "2027-03" → "Mar-27"
@@ -124,11 +128,13 @@ function start(contracts, curveData, close, summary, markets) {
     // Sizing input: the structure's DV01, or one leg's lots or swap notional ("lots1", "ntl0", …).
     size: { by: hashParam("by", "dv01"), value: Number(hashParam("v", "100000")) || 100000 },
     dir: hashParam("d", "long", ["long", "short"]),   // long the structure: long ASW (buy futures, pay IRS) on legs with a + weight
+    basis: hashParam("b", "fwd", SPREAD_BASES.map((b) => b.code)),   // DTCC: spread basis
+    win: Number(hashParam("w", "1", WINDOWS.map(String))),           // VWAP window, report days
     view: "pkg",   // trades panel of a structure: "pkg" (package trades) or a leg's product code
   };
 
   const gpKey = (kind, ccy, fixing, prod, x) => `${kind}|${ccy} ${fixing.dtcc} ${prod} ${monYY(x)}`;
-  // DTCC closing values (data/gp/dtcc_close.json, sparse [[date, value], ...]): the day's last trade.
+  // DTCC daily VWAPs (data/gp/dtcc_close.json, sparse [[date, value], ...]).
   const lastObs = (key) => { const o = close.series[key]?.at(-1); return o ? { date: o[0], value: o[1] } : null; };
   const fixingOf = () => FIXINGS[state.ccy].find((f) => f.code === state.fixing);
 
@@ -139,7 +145,7 @@ function start(contracts, curveData, close, summary, markets) {
     const fixing = fixingOf();
     const front = contracts[prod]?.expiry;
     if (source === "eurex") return new Map(front ? [[front, null]] : []);
-    const re = new RegExp(`^INV(SPREAD)?CLOSE\\|${ccy} ${fixing.dtcc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ${prod} ([A-Z][a-z]{2}-\\d\\d)$`);
+    const re = new RegExp(`^INV(SPREAD|FWD)?VWAP\\|${ccy} ${fixing.dtcc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ${prod} ([A-Z][a-z]{2}-\\d\\d)$`);
     const xs = new Map(front ? [[front, null]] : []);
     for (const k of Object.keys(close.series)) {
       const m = k.match(re);
@@ -183,7 +189,7 @@ function start(contracts, curveData, close, summary, markets) {
   async function render() {
     const xs = normalise();
     const my = ++token;
-    setHash({ d: state.dir, c: state.ccy, m: state.mode, p: state.legs.join(","), x: state.x ?? "", i: state.fixing, s: state.source, by: state.size.by, v: state.size.value });
+    setHash({ w: state.win, b: state.basis, d: state.dir, c: state.ccy, m: state.mode, p: state.legs.join(","), x: state.x ?? "", i: state.fixing, s: state.source, by: state.size.by, v: state.size.value });
     renderControls(xs);
     if (!state.x) { body.replaceChildren(el("p", { class: "muted" }, "No expiry with invoice trades in every leg.")); return; }
     body.replaceChildren(el("p", { class: "muted" }, state.source === "eurex" ? "Loading Eurex EFS trades…" : `Loading the last ${DTCC_DAYS[state.mode]} days of DTCC trades…`));
@@ -220,7 +226,9 @@ function start(contracts, curveData, close, summary, markets) {
         : el("span", {}, FIXINGS[ccy][0].label)),
       group("Source", SOURCES[ccy].length > 1
         ? segmented(SOURCES[ccy], state.source, (v) => { state.source = v; state.x = null; render(); })
-        : el("span", {}, SOURCES[ccy][0].label))),
+        : el("span", {}, SOURCES[ccy][0].label)),
+      state.source === "dtcc" ? group("Spread", segmented(SPREAD_BASES, state.basis, (v) => { state.basis = v; render(); })) : "",
+      group("VWAP", segmented(WINDOWS.map((n) => ({ code: String(n), label: n === 1 ? "daily" : `${n}d` })), String(state.win), (v) => { state.win = +v; render(); }))),
     mode === "out" ? "" : el("div", { class: "muted small", style: { marginTop: "4px" } },
       `Level = ${comboName(mode, state.legs)} (invoice spreads, bp).`));
   }
@@ -270,16 +278,16 @@ function start(contracts, curveData, close, summary, markets) {
       split = cl;
       trades = cl.split ? gross.kept.filter((r) => (r.v > cuts.get(r.day)) === (fixing.code === "E6M")) : gross.kept;
       dropped = gross.dropped.length;
-      // Close: lot-weighted average of each day's last CLOSE_TRADES trades (trades are in time order, outliers out).
+      // Daily VWAP by lots of the day's good trades.
       const byDay = new Map();
       for (const r of trades) (byDay.get(r.day) ?? byDay.set(r.day, []).get(r.day)).push(r);
       history = [...byDay].map(([date, rs]) => {
         // Good trades: within max(3bp, 8 MADs) of the day's median spread.
         const med = median(rs.map((r) => r.sp)), mad = median(rs.map((r) => Math.abs(r.sp - med))) || 0;
         const good = rs.filter((r) => Math.abs(r.sp - med) <= Math.max(3, 8 * mad));
-        const last = good.slice(-CLOSE_TRADES), q = last.reduce((a, r) => a + r.lots, 0);
-        const avg = (f) => last.reduce((a, r) => a + f(r) * r.lots, 0) / q;
-        return { date, sp: avg((r) => r.sp), rate: avg((r) => r.rate), fy: avg((r) => r.rate - r.sp / 100) };
+        const q = good.reduce((a, r) => a + r.lots, 0);
+        const avg = (f) => good.reduce((a, r) => a + f(r) * r.lots, 0) / q;
+        return { date, sp: avg((r) => r.sp), rate: avg((r) => r.rate), fy: avg((r) => r.rate - r.sp / 100), wRate: q, wSp: q };
       });
     } else {
       const fc = `${prod} ${monYY(x)}`;
@@ -291,17 +299,24 @@ function start(contracts, curveData, close, summary, markets) {
       const byDate = new Map();
       const add = (kind, field) => {
         for (const [date, v] of close.series[gpKey(kind, ccy, fixing, prod, x)] ?? []) {
-          (byDate.get(date) ?? byDate.set(date, { date, sp: null, rate: null, fy: null }).get(date))[field] = v;
+          (byDate.get(date) ?? byDate.set(date, { date, sp: null, rate: null, fy: null, fsp: null }).get(date))[field] = v;
         }
       };
-      add("INVCLOSE", "rate"); add("INVSPREADCLOSE", "sp"); add("FUTYCLOSE", "fy");
+      add("INVVWAP", "rate"); add("INVSPREADVWAP", "sp"); add("FUTYVWAP", "fy"); add("INVFWDVWAP", "fsp");
+      add("INVVWAPNTL", "wRate"); add("INVSPREADVWAPNTL", "wSp"); add("INVFWDVWAPNTL", "wFsp");
       history = [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
     }
+    const daily = history;   // daily VWAPs, kept for the daily vol whatever the window
+    if (state.win > 1) history = rolling(history, source === "eurex" ? [...new Set(history.map((d) => d.date))].sort() : summary.days, state.win);
 
     // The swap: start and end of the latest trade (its matched deliverable), else delivery to the model CTD's maturity.
     const lastTrade = trades.at(-1);
     let bond = lastTrade?.bond ?? null, start = lastTrade?.eff ?? null, end = lastTrade?.mat ?? null;
     if (!bond && front) { bond = front.ctd; start = c.delivery; end = front.ctd.maturity; }
+
+    // The spread used for history and levels: rate − bond forward yield (DTCC, when chosen) or the reported spread.
+    const fwdBasis = source === "dtcc" && state.basis === "fwd";
+    for (const d of new Set([...history, ...daily])) d.v = fwdBasis ? d.fsp : d.sp;
 
     // Futures price: Eurex's EFP VWAP for Eurex contracts; for Treasuries the price implied by the latest DTCC
     // trade with a reported spread, else the CTD model's fair value.
@@ -332,10 +347,37 @@ function start(contracts, curveData, close, summary, markets) {
     // Latest spread: the last trade with one, else the last close on file.
     const lastSp = [...trades].reverse().find((r) => r.sp != null);
     const lastHist = [...history].reverse().find((d) => d.sp != null);
-    const latest = lastSp ? { value: lastSp.sp, date: lastSp.day, note: `${dayLabel(lastSp.day)} ${lastSp.time}` }
+    let latest = lastSp ? { value: lastSp.sp, date: lastSp.day, note: `${dayLabel(lastSp.day)} ${lastSp.time}` }
       : lastHist ? { value: lastHist.sp, date: lastHist.date, note: `${dayLabel(lastHist.date)} close` } : null;
-    return { prod, c, isFront, trades, history, split, dropped, bond, swap, futures, fwdYield, lotDV01, latest,
+    if (fwdBasis) {
+      const h = [...history].reverse().find((d) => d.fsp != null);
+      latest = h ? { value: h.fsp, date: h.date, note: `${dayLabel(h.date)} VWAP · rate − bond fwd yield` } : null;
+    }
+    return { prod, c, isFront, trades, history, daily, split, dropped, bond, swap, futures, fwdYield, lotDV01, latest,
       curveSp: swap && fwdYield != null ? (swap.par - fwdYield) * 100 : null };
+  }
+
+  // Multi-day VWAP: on each report day, every field averaged over the last `win` report days weighted by each
+  // day's notional (lots for Eurex); a day with no weight on file counts as 1.
+  function rolling(history, days, win) {
+    const at = new Map(history.map((d) => [d.date, d]));
+    const fields = [["rate", "wRate"], ["sp", "wSp"], ["fy", "wSp"], ["fsp", "wFsp"]];
+    const out = [];
+    days.forEach((day, i) => {
+      if (day < history[0]?.date) return;
+      const span = days.slice(Math.max(0, i - win + 1), i + 1).map((d) => at.get(d)).filter(Boolean);
+      const row = { date: day };
+      let any = false;
+      for (const [f, wf] of fields) {
+        const xs = span.filter((d) => d[f] != null);
+        if (!xs.length) { row[f] = null; continue; }
+        const w = xs.reduce((a, d) => a + (d[wf] ?? 1), 0);
+        row[f] = xs.reduce((a, d) => a + d[f] * (d[wf] ?? 1), 0) / w;
+        any = true;
+      }
+      if (any) out.push(row);
+    });
+    return out;
   }
 
   // ---- the structure
@@ -346,22 +388,23 @@ function start(contracts, curveData, close, summary, markets) {
     const sum = (f) => (legData.every((l) => f(l) != null) ? legData.reduce((a, l, i) => a + w[i] * f(l), 0) : null);
     const ctx = { ccy, mode, x, source, fixing: fixingOf(), sym: SYMBOL[ccy], w, legs: legData, name: comboName(mode, state.legs),
       latest: sum((l) => l.latest?.value), curve: sum((l) => l.curveSp) };
-    if (mode === "out") return ctx;
-
-    // History: daily level where every leg has a spread. DTCC spreads are sparse (about one trade in ten reports
-    // one), so a leg's last close is carried for up to STALE report days; Eurex legs must trade that day.
-    const stale = source === "eurex" ? 0 : STALE;
-    const dates = source === "eurex" ? [...new Set(legData.flatMap((l) => l.history.map((d) => d.date)))].sort() : summary.days;
-    const pos = new Map(dates.map((d, i) => [d, i]));
-    const at = legData.map((l) => new Map(l.history.filter((d) => d.sp != null).map((d) => [d.date, d.sp])));
-    const last = legData.map(() => null);
-    ctx.history = [];
-    for (const d of dates) {
-      at.forEach((m, i) => { if (m.has(d)) last[i] = { v: m.get(d), i: pos.get(d) }; });
-      if (last.every((o) => o && pos.get(d) - o.i <= stale) && at.some((m) => m.has(d))) {
-        ctx.history.push({ date: d, sp: last.reduce((a, o, i) => a + w[i] * o.v, 0), fresh: at.every((m) => m.has(d)) });
-      }
+    if (mode === "out") {
+      ctx.series = legData[0].history.filter((d) => d.v != null).map((d) => ({ date: d.date, v: d.v }));
+      ctx.daily = legData[0].daily.filter((d) => d.v != null).map((d) => ({ date: d.date, v: d.v }));
+      return ctx;
     }
+
+    // History: the level on days every leg has a spread.
+    const at = legData.map((l) => new Map(l.history.filter((d) => d.v != null).map((d) => [d.date, d.v])));
+    const dates = [...at[0].keys()].filter((d) => at.every((m) => m.has(d))).sort();
+    ctx.history = dates.map((d) => ({ date: d, sp: at.reduce((a, m, i) => a + w[i] * m.get(d), 0) }));
+    ctx.series = ctx.history.map((d) => ({ date: d.date, v: d.sp }));
+    const atDaily = legData.map((l) => new Map(l.daily.filter((d) => d.v != null).map((d) => [d.date, d.v])));
+    ctx.daily = [...atDaily[0].keys()].filter((d) => atDaily.every((m) => m.has(d))).sort()
+      .map((d) => ({ date: d, v: atDaily.reduce((a, m, i) => a + w[i] * m.get(d), 0) }));
+    const lastDay = ctx.history.at(-1);
+    ctx.latest = lastDay?.sp ?? null;
+    ctx.latestDate = lastDay?.date ?? null;
 
     // Package trades: legs executed together (DTCC: one package id; Eurex: the same second) that include every leg.
     const key = (r) => (source === "eurex" ? r.t : r.grp);
@@ -405,14 +448,117 @@ function start(contracts, curveData, close, summary, markets) {
         tile("Last swap rate", lastRate ? `${lastRate.rate.toFixed(4)}%` : "–", lastRate ? `${dayLabel(lastRate.day)} ${lastRate.time} · ${size(lastRate)}` : "no trade in range"),
         tile("Futures", l.futures ? fmt.n(l.futures.price, 3) : "–", l.futures ? `${dayLabel(l.futures.date)} · ${l.futures.src}` : "front contract only"),
         tile("Futures yield", l.fwdYield == null ? "–" : `${l.fwdYield.toFixed(4)}%`, l.bond ? `${l.bond.name}, forward to ${l.swap ? short(l.swap.start) : "delivery"}` : ""),
-        tile("Curve invoice spread", bp(ctx.curve), ctx.curve == null ? "needs a futures price and CF" : "curve forward rate − futures-implied yield"));
+        tile("Curve invoice spread", bp(ctx.curve), ctx.curve == null ? "needs a futures price and CF" : "curve forward rate − futures-implied yield"),
+        bidAskTile(ctx));
     }
     const pk = ctx.packages.at(-1);
     return el("div", { class: "tiles" },
-      tile(`${ctx.name}`, bp(ctx.latest), "from each leg's latest spread"),
+      tile(`${ctx.name}`, bp(ctx.latest), ctx.latestDate ? `${dayLabel(ctx.latestDate)} · every leg's ${state.win === 1 ? "daily" : `${state.win}-day`} VWAP` : "no day with every leg"),
       tile("Last package trade", pk ? (pk.sp != null ? bp(pk.sp) : `${fmt.s(pk.rateBp, 2)} bp`) : "–",
         pk ? `${dayLabel(pk.day)} ${pk.time}${pk.sp != null ? "" : pk.quoted != null ? ` · quoted ${pk.quoted.toFixed(2)} · swap rates` : " · swap rates only"}` : "none in range"),
-      ...L.map((l) => tile(`${l.prod} ${monYY(ctx.x)}`, bp(l.latest?.value), l.latest ? l.latest.note : "no reported spread")));
+      ...L.map((l) => tile(`${l.prod} ${monYY(ctx.x)}`, bp(l.latest?.value), l.latest ? l.latest.note : "no reported spread")),
+      bidAskTile(ctx));
+  }
+
+  // Suggested bid / ask = mid ∓ p% × daily vol, the daily vol being the standard deviation of the day-to-day changes
+  // in the daily VWAP level over the last n changes (daily whatever VWAP window is shown). Mid: the latest level or
+  // the curve level. Bid, mid and ask can each be typed over, per structure (contract or legs, expiry, fixing and
+  // source): a typed mid re-centres the bid and ask; a typed bid or ask is kept as typed, and the mid shown is then
+  // the middle of the two. Settings and typed quotes are kept in the browser.
+  function bidAskTile(ctx) {
+    const saved = (() => { try { return JSON.parse(localStorage.getItem(BIDASK_KEY)) ?? {}; } catch { return {}; } })();
+    const cfg = { pct: 50, n: 20, mid: "latest", ...saved };
+    if (typeof cfg.mid === "number") cfg.mid = "latest";     // older settings kept a typed mid here
+    const host = el("div", { class: "tile", style: { gridColumn: "span 2" } });
+    const save = () => { try { localStorage.setItem(BIDASK_KEY, JSON.stringify(cfg)); } catch { /* private mode */ } };
+    const qKey = `${ctx.ccy} ${ctx.mode} ${state.legs.join(",")} ${ctx.x} ${ctx.fixing.code} ${ctx.source}`;
+    const quotes = (() => { try { return JSON.parse(localStorage.getItem(QUOTES_KEY)) ?? {}; } catch { return {}; } })();
+    const ov = quotes[qKey] ?? {};
+    const keepQuotes = () => {
+      if (Object.keys(ov).length) quotes[qKey] = ov; else delete quotes[qKey];
+      try { localStorage.setItem(QUOTES_KEY, JSON.stringify(quotes)); } catch { /* private mode */ }
+    };
+    const num = (key, width, label, min) => {
+      const node = el("input", { type: "text", inputmode: "decimal", value: cfg[key], "aria-label": label, style: { width, textAlign: "right" } });
+      node.addEventListener("change", () => {
+        const v = Number(node.value);
+        if (isFinite(v) && v >= min) {
+          cfg[key] = v; save();
+          // A new width: the bid and ask are re-set around the mid shown, which does not move.
+          if (ov.bid != null || ov.ask != null) {
+            if (shownMid != null) ov.mid = Math.round(shownMid * 1e4) / 1e4;
+            delete ov.bid; delete ov.ask; keepQuotes();
+          }
+        }
+        draw();
+      });
+      node.addEventListener("keydown", (e) => { if (e.key === "Enter") node.blur(); });
+      return node;
+    };
+    // A quote field: shows the value, typed over it is kept (blank: back to the suggestion).
+    const quote = (key, value, label, onSet) => {
+      const node = el("input", { type: "text", inputmode: "decimal", value: value == null ? "" : value.toFixed(2), "aria-label": label,
+        class: ov[key] != null ? "changed" : null, title: ov[key] != null ? "Typed: clear it to go back to the suggestion" : "Suggested: type over it to change",
+        style: { width: "5.5em", textAlign: "right", fontSize: "15px" } });
+      node.addEventListener("change", () => {
+        const t = node.value.trim();
+        if (t === "") delete ov[key];
+        else { const v = Number(t); if (isFinite(v)) onSet(v); }
+        keepQuotes(); draw();
+      });
+      node.addEventListener("keydown", (e) => { if (e.key === "Enter") node.blur(); });
+      return node;
+    };
+    let shownMid = null;   // the mid on screen, kept when the width changes
+    (ctx.onSize ??= []).push(() => draw());   // the package size sets the DV01 behind the edge
+    const draw = () => {
+      const xs = (ctx.daily ?? []).slice(-(cfg.n + 1)).map((d) => d.v);
+      const chg = xs.slice(1).map((v, i) => v - xs[i]);
+      const m = chg.reduce((a, v) => a + v, 0) / chg.length;
+      const vol = chg.length >= 2 ? Math.sqrt(chg.reduce((a, v) => a + (v - m) ** 2, 0) / (chg.length - 1)) : null;
+      const auto = { latest: ctx.latest, curve: ctx.curve }[cfg.mid] ?? null;
+      const half = vol == null ? null : (cfg.pct / 100) * vol;
+      const mid0 = ov.mid ?? auto;
+      const bid = ov.bid ?? (mid0 != null && half != null ? mid0 - half : null);
+      const ask = ov.ask ?? (mid0 != null && half != null ? mid0 + half : null);
+      const mid = ov.bid != null || ov.ask != null ? (bid != null && ask != null ? (bid + ask) / 2 : mid0) : mid0;
+      shownMid = mid;
+      const midSel = el("select", { "aria-label": "Suggested mid", onchange: (e) => { cfg.mid = e.target.value; save(); draw(); } },
+        [["latest", "latest"], ["curve", "curve"]].map(([c, l]) => el("option", { value: c, selected: cfg.mid === c }, l)));
+      const typed = ["bid", "mid", "ask"].filter((q) => ov[q] != null);
+      host.replaceChildren(
+        el("div", { class: "k" }, "Suggested mid · bid / ask (bp)"),
+        el("div", { class: "row", style: { gap: "6px", margin: "2px 0", alignItems: "center" } },
+          el("label", { class: "muted small" }, "Mid"),
+          quote("mid", mid, "Mid (bp)", (v) => { ov.mid = v; delete ov.bid; delete ov.ask; }),
+          el("span", { style: { width: "10px" } }),
+          el("label", { class: "muted small" }, "Bid"),
+          quote("bid", bid, "Bid (bp)", (v) => { ov.bid = v; }),
+          el("span", { class: "muted" }, "/"),
+          quote("ask", ask, "Ask (bp)", (v) => { ov.ask = v; }),
+          el("label", { class: "muted small" }, "Ask"),
+          typed.length ? el("button", { class: "btn", title: "Clear the typed quotes", onclick: () => { for (const q of typed) delete ov[q]; keepQuotes(); draw(); } }, "Reset") : ""),
+        (() => {
+          const dv = ctx.levelDV01;
+          if (bid == null || ask == null || mid == null) return "";
+          const money = (bpv) => (dv == null ? "–" : fmt.ccy(ctx.sym, bpv * dv));
+          const cls = (x) => (x > 0.004 ? "pos" : x < -0.004 ? "neg" : "");
+          return el("div", { class: "row small", style: { gap: "10px", margin: "2px 0" },
+            title: "Edge = (mid − bid) or (ask − mid) in bp × the package's P&L per bp of the level (Package panel DV01; a fly's level moves twice its belly, so half its DV01)" },
+            el("span", {}, "Edge to bid ", el("b", { class: cls(mid - bid) }, money(mid - bid)), el("span", { class: "muted" }, ` (${(mid - bid).toFixed(2)} bp)`)),
+            el("span", {}, "to ask ", el("b", { class: cls(ask - mid) }, money(ask - mid)), el("span", { class: "muted" }, ` (${(ask - mid).toFixed(2)} bp)`)),
+            el("span", { class: "muted" }, dv == null ? "set a size in Package" : `at ${fmt.ccy(ctx.sym, dv)}/bp of the level`));
+        })(),
+        el("div", { class: "n" }, bid != null && ask != null
+          ? `width ${(ask - bid).toFixed(2)} bp${vol != null ? ` · suggested ±${half.toFixed(2)} = ${cfg.pct}% of daily vol ${vol.toFixed(2)} bp (${chg.length} daily changes)` : ""}${typed.length ? ` · typed: ${typed.join(", ")}` : ""}`
+          : mid == null ? "no mid" : "too few days for a daily vol: type the bid and ask"),
+        el("div", { class: "row small", style: { gap: "4px", marginTop: "4px", flexWrap: "wrap" } },
+          el("label", {}, "mid from"), midSel,
+          el("label", {}, "±"), num("pct", "3.5em", "Percent of daily vol", 0), el("label", {}, "% of daily vol, last"),
+          num("n", "3em", "Daily changes", 2), el("label", {}, "days")));
+    };
+    draw();
+    return host;
   }
 
   // Sizes and the swap of every leg in one table. Leg DV01 = D × |weight| / max |weight|: a spread carries D on
@@ -431,6 +577,9 @@ function start(contracts, curveData, close, summary, markets) {
         const per = m[1] === "lots" ? l.lotDV01 : l.swap?.unitDV01;
         D = per ? (value * per) / scale[+m[2]] : NaN;
       }
+      // The structure's P&L for +1bp of its level: D on the largest-weight leg ÷ that weight (fly: D / 2).
+      ctx.levelDV01 = isFinite(D) ? D / Math.max(...w.map(Math.abs)) : null;
+      ctx.onSize?.forEach((f) => f());
       const unitOf = (key) => (key === "dv01" ? 1e3 : key.startsWith("ntl") ? 1e6 : 1);
       const input = (key, shown, enabled, label) => {
         const node = el("input", { type: "text", inputmode: "decimal", value: key === by ? inUnit(value, unitOf(key)) : shown, disabled: !enabled,
@@ -493,52 +642,87 @@ function start(contracts, curveData, close, summary, markets) {
     };
     const tag = `${expiryLabel(ctx.x)} · ${ctx.fixing.label}`;
 
-    const rates = ctx.legs.flatMap((l, i) => {
-      const rt = l.history.filter((d) => d.rate != null);
-      const fy = l.history.filter((d) => d.fy != null);
-      return [
-        { type: "scatter", mode: "lines", name: `${l.prod} IRS`, x: rt.map((d) => d.date), y: rt.map((d) => d.rate), line: { color: COLORS[i], width: 1.5 } },
-        { type: "scatter", mode: "lines+markers", name: `${l.prod} futures yield`, x: fy.map((d) => d.date), y: fy.map((d) => d.fy),
-          line: { color: COLORS[i], width: 1, dash: "dot" }, marker: { size: 4 } },
-      ];
-    });
-    const left = chart(`Futures yield and IRS rate · ${tag}`, rates, { yaxis: { title: { text: "%" }, tickformat: ".2f" } },
-      ctx.source === "eurex" ? "Close: average of each day's last 3 good Eurex EFS trades, by lots. Futures yield = IRS rate − invoice spread."
-        : "Close: average of each day's last 3 good DTCC trades, by notional. Futures yield = IRS rate − invoice spread of the last 3 trades reporting a spread (about one in ten do).",
-      "No history on file.");
+    const left = curvePanel(ctx, tag);
 
     const spreads = [];
     let note;
+    const basisNote = state.basis === "fwd"
+      ? "Spread = swap rate − the forward yield of the bond each swap ends with (every trade). It differs from the invoice spread (against the futures-implied yield) by the CTD's net basis in yield."
+      : "Spread = the invoice spread DTCC reports, about one trade in ten (package quotes excluded).";
     if (ctx.mode === "out") {
       const l = ctx.legs[0];
-      const sp = l.history.filter((d) => d.sp != null);
-      spreads.push({ type: "scatter", mode: "lines+markers", name: "Close", x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
-        line: { color: COLORS[0], width: 1.5 }, marker: { size: 5 } });
+      const line = (f, name, color, extra = {}) => {
+        const xs = l.history.filter((d) => d[f] != null);
+        return { type: "scatter", mode: "lines+markers", name, x: xs.map((d) => d.date), y: xs.map((d) => d[f]), line: { color, width: 1.5 }, marker: { size: 5 }, ...extra };
+      };
+      if (ctx.source === "dtcc") {
+        const fwd = state.basis === "fwd";
+        spreads.push(line("fsp", "Rate − bond fwd yield", COLORS[fwd ? 0 : 1], fwd ? {} : { line: { color: COLORS[1], width: 1, dash: "dot" }, marker: { size: 3 } }));
+        spreads.push(line("sp", "Reported", COLORS[fwd ? 1 : 0], fwd ? { line: { color: COLORS[1], width: 1, dash: "dot" }, marker: { size: 4 } } : {}));
+      } else spreads.push(line("sp", state.win === 1 ? "Daily VWAP" : `${state.win}-day VWAP`, COLORS[0]));
       if (ctx.source === "eurex") {
         spreads.push({ type: "scatter", mode: "markers", name: "Trades", x: l.trades.map((r) => r.t.replace("T", " ")), y: l.trades.map((r) => r.sp),
           marker: { color: COLORS[0], size: 3, opacity: 0.35 }, hovertemplate: "%{x}<br>%{y:.2f} bp<extra></extra>" });
       }
-      note = ctx.source === "eurex" ? `Close: average of each day's last 3 good trades; dots: every trade.${splitNote(l)}` : "Close: average of each day's last 3 good DTCC trades reporting a spread, by notional (package quotes excluded).";
+      note = ctx.source === "eurex" ? `Daily VWAP of the good trades, by lots; dots: every trade.${splitNote(l)}` : `${state.win === 1 ? "Daily VWAPs" : `${state.win}-report-day VWAPs`} by notional. ${basisNote}`;
     } else {
       const h = ctx.history;
       spreads.push({ type: "scatter", mode: "lines+markers", name: ctx.name, x: h.map((d) => d.date), y: h.map((d) => d.sp),
-        line: { color: COLORS[0], width: 1.5 }, marker: { size: h.map((d) => (d.fresh ? 6 : 3)) } });
+        line: { color: COLORS[0], width: 1.5 }, marker: { size: 5 } });
       const pk = ctx.packages.filter((p) => p.sp != null);
       if (pk.length) {
         spreads.push({ type: "scatter", mode: "markers", name: "Package trades", x: pk.map((p) => p.t.replace("T", " ")), y: pk.map((p) => p.sp),
           marker: { color: COLORS[2], size: 7, symbol: "diamond" }, hovertemplate: "%{x}<br>%{y:.2f} bp<extra></extra>" });
       }
       ctx.legs.forEach((l, i) => {
-        const sp = l.history.filter((d) => d.sp != null);
-        spreads.push({ type: "scatter", mode: "lines", name: l.prod, x: sp.map((d) => d.date), y: sp.map((d) => d.sp),
+        const sp = l.history.filter((d) => d.v != null);
+        spreads.push({ type: "scatter", mode: "lines", name: l.prod, x: sp.map((d) => d.date), y: sp.map((d) => d.v),
           line: { color: COLORS[3 + i], width: 1, dash: "dot" }, visible: "legendonly" });
       });
-      note = ctx.source === "eurex" ? "From each leg's close (last 3 good Eurex trades), on days every leg traded. Legs: click in the legend."
-        : `From each leg's close (last 3 good DTCC trades with a spread), carried up to ${STALE} report days (small dots). Legs: click in the legend.`;
+      note = ctx.source === "eurex" ? "From each leg's daily VWAP of good Eurex trades, on days every leg traded. Legs: click in the legend."
+        : `From each leg's ${state.win === 1 ? "daily" : `${state.win}-report-day`} VWAP, on days every leg has one. ${basisNote} Legs: click in the legend.`;
     }
     const right = chart(`Invoice spread${ctx.mode === "out" ? "" : `: ${ctx.name}`} · ${tag}`, spreads, { yaxis: { title: { text: "bp" } } }, note,
       ctx.mode === "out" ? "No invoice spread on file." : "No day on file with a spread in every leg.");
     return el("div", { class: "grid cols-2" }, left, right);
+  }
+
+  // The invoice spread curve: every contract's latest level (same expiry, fixing, source and basis as above), by
+  // its CTD's maturity, now and some report days earlier. The structure's legs are marked. Filled in once loaded.
+  function curvePanel(ctx, tag) {
+    const node = el("div", { class: "plot" });
+    const status = el("p", { class: "muted" }, "Loading every contract…");
+    const host = el("section", { class: "panel" }, el("h2", {}, `Invoice spread curve · ${tag}`), status);
+    const vwap = state.win === 1 ? "daily VWAP" : `${state.win}-day VWAP`;
+    const mine = ctx.legs.map((l) => l.prod);
+    Promise.all(PRODUCTS[ctx.ccy].map((p) => ctx.legs.find((l) => l.prod === p) ?? gatherLeg(p).catch(() => null))).then((all) => {
+      if (!host.isConnected && !document.body.contains(host)) return;
+      const pts = all.filter((l) => l?.bond && l.history.some((d) => d.v != null)).map((l) => {
+        const h = l.history.filter((d) => d.v != null);
+        const t = (Date.parse(l.bond.maturity) - Date.now()) / (365.25 * DAY);
+        const back = (n) => { const d = summary.days.at(-1 - n); return d ? [...h].reverse().find((x) => x.date <= d) : null; };
+        return { prod: l.prod, t, now: h.at(-1), w1: back(5), m1: back(21), bond: l.bond.name };
+      }).sort((a, b) => a.t - b.t);
+      if (!pts.length) { status.textContent = "No contract with a spread on file."; return; }
+      const trace = (key, name, color, extra = {}) => {
+        const xs = pts.filter((p) => p[key]);
+        return { type: "scatter", mode: "lines+markers", name, x: xs.map((p) => p.t), y: xs.map((p) => p[key].v), text: xs.map((p) => p.prod),
+          customdata: xs.map((p) => `${p.bond} · ${dayLabel(p[key].date)}`), line: { color, width: 1.5 }, marker: { size: 6 },
+          hovertemplate: "%{text}: %{y:.2f} bp<br>%{customdata}<extra>" + name + "</extra>", ...extra };
+      };
+      const sel = pts.filter((p) => mine.includes(p.prod));
+      const data = [
+        trace("m1", "~1 month ago", COLORS[9], { line: { color: COLORS[9], width: 1, dash: "dot" }, marker: { size: 4 } }),
+        trace("w1", "~1 week ago", COLORS[1], { line: { color: COLORS[1], width: 1, dash: "dash" }, marker: { size: 4 } }),
+        { ...trace("now", "Latest", COLORS[0]), mode: "lines+markers+text", textposition: "top center", textfont: { size: 10 } },
+        { type: "scatter", mode: "markers", name: ctx.mode === "out" ? "Selected" : "Legs", x: sel.map((p) => p.t), y: sel.map((p) => p.now.v),
+          marker: { color: "rgba(0,0,0,0)", size: 14, line: { color: COLORS[2], width: 2 } }, hoverinfo: "skip" },
+      ];
+      status.replaceWith(node, footnotes(`Each contract's latest ${vwap} against its CTD's (matched deliverable's) years to maturity; dashed and dotted: the level 5 and 21 report days earlier. `
+        + `Contracts without a level for this expiry are left out. ${state.source === "dtcc" ? (state.basis === "fwd" ? "Spread: rate − bond forward yield." : "Spread: reported invoice spreads.") : "Eurex EFS trades."}`));
+      plot(node, data, { legend: { orientation: "h", y: 1.14 }, xaxis: { title: { text: "CTD maturity (years)" } }, yaxis: { title: { text: "bp" } } }, 320);
+    });
+    return host;
   }
 
   function splitNote(l) {
@@ -623,5 +807,10 @@ function methodNote() {
       el("li", {}, "Invoice spread = fixed rate of a forward swap from the futures delivery date to the deliverable's maturity − the deliverable's yield implied by the futures price (forward price = futures × CF on the delivery date), in bp."),
       el("li", {}, "Spread = second leg − first; fly = 2 × belly − wings. Long a leg (long its ASW) = buy the futures and pay fixed on the swap: it gains when the swap rate rises against the futures yield."),
       el("li", {}, "USD: DTCC, SOFR swaps DTCC flags as packaged with a Treasury futures contract. EUR: Eurex EFS trades (spread computed from each trade's swap rate and futures price) or DTCC (€STR and 6M Euribor)."),
+      el("li", {}, "History: daily VWAPs, or (VWAP: 3d, 5d, 10d) on each report day the VWAP of the last n report days, each day weighted by its traded notional (Eurex: lots). DTCC reports an invoice spread on about one trade in ten, so by default (Spread: Rate − bond fwd yield) every trade is used: swap rate − the forward yield of the bond the swap ends with, its cash yield that day carried to the swap start at the overnight repo proxy (EFFR or €STR plus today's gap to the O/N repo point). That differs from the invoice spread by the CTD's net basis in yield. Reported: DTCC's own invoice spreads only. Spreads and flies: on days every leg has a value; trades far from the contract's level over the surrounding days are left out."),
+      el("li", {}, "Invoice spread curve: every contract's latest level for the expiry, fixing and spread chosen, against its matched deliverable's years to maturity, with the level 5 and 21 report days earlier."),
+      el("li", {}, "Edge: (mid − bid) and (ask − mid) in bp × the package's P&L for 1bp of the level, from the size in the Package panel (outright and spread: its DV01; fly: half, as the level is 2 × belly − wings)."),
+      el("li", {}, "Bid, mid and ask can be typed over (per structure, expiry, fixing and source; kept in this browser): a typed mid re-centres the suggested bid and ask, a typed bid or ask stays as typed and the mid is their middle until the % of daily vol or the days are changed, which re-sets the bid and ask around the mid shown (the mid does not move); clear a field or press Reset to go back to the suggestion."),
+      el("li", {}, "Suggested bid / ask: mid ∓ p% × daily vol, the daily vol being the standard deviation of the last n day-to-day changes in the daily VWAP level (daily whichever VWAP window is shown; days without a level are skipped). Settings are kept in this browser."),
       el("li", {}, "Curve rate: par rate of the leg's swap off Eurex Clearing's curves. Futures: Eurex EFP VWAP for EUR; for USD, implied by the latest DTCC trade with a reported spread.")));
 }

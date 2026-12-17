@@ -48,7 +48,7 @@ import pandas as pd
 import requests
 
 import futures
-from common import DATA, ROOT, add_business_days, add_months, frac_name, get, pricer, write_json
+from common import DATA, ROOT, accrued, add_business_days, add_months, frac_name, get, pricer, write_json, yield_from_price
 
 URL = "https://pddata.dtcc.com/ppd/api/report/cumulative/cftc/CFTC_CUMULATIVE_RATES_{:%Y_%m_%d}.zip"
 OUT = DATA / "dtcc"
@@ -423,6 +423,122 @@ def bond_yield(ccy, day, mat, tenor):
     return None
 
 
+@cache
+def bond_terms():
+    """{ccy: sorted [(maturity, coupon, freq, bond ids)]} of the bonds in the yield histories."""
+    out = {}
+    hist = DATA / "history"
+    if (hist / "UST_bonds.csv").exists():
+        b = pd.read_csv(hist / "UST_bonds.csv", dtype={"cusip": str})
+        by = {}
+        for c, cp, m in zip(b["cusip"], b["coupon"], b["maturity"]):
+            by.setdefault((m, float(cp)), []).append(c)
+        out["USD"] = sorted((m, cp, 2, ids) for (m, cp), ids in by.items())
+    by = {}
+    for market in ("DE", "FR", "IT"):
+        mk = DATA / "markets" / f"{market}.json"
+        if mk.exists():
+            for b in json.loads(mk.read_text())["bonds"]:
+                by.setdefault((b["maturity"], float(b["coupon"])), []).append(b["id"])
+    out["EUR"] = sorted((m, cp, 1, ids) for (m, cp), ids in by.items())
+    return out
+
+
+@cache
+def repo_history():
+    """{ccy: {date: overnight repo proxy (%)}}: EFFR (USD) or €STR (EUR) from data/gp/policy.json, plus today's gap
+    between the market files' O/N repo point and that fixing (SOFR − EFFR, GC − €STR), taken as constant."""
+    path = DATA / "gp" / "policy.json"
+    if not path.exists():
+        return {}
+    pol = json.loads(path.read_text())
+    out = {}
+    for ccy, name, market in (("USD", "EFFR", "UST"), ("EUR", "€STR", "DE")):
+        s = {d: v for d, v in zip(pol["dates"], pol["series"].get(name, [])) if v is not None}
+        if not s:
+            continue
+        gap = 0.0
+        mk = DATA / "markets" / f"{market}.json"
+        if mk.exists():
+            pts = json.loads(mk.read_text()).get("repo", {}).get("points", [])
+            if pts:
+                gap = pts[0]["rate"] - s[max(s)]
+        out[ccy] = pd.Series({d: v + gap for d, v in s.items()}).sort_index()
+    return out
+
+
+MATCH_BOND_DAYS = 7   # a swap is against a bond maturing within this many days of the swap's end
+FWD_WINDOW = 5        # days either side for the reference level of the rate − bond forward yield spread
+FWD_TOLERANCE = 6     # bp: a trade further than this from that reference is off-market and left out
+
+
+@cache
+def forward_yield(ccy, day, eff, mat):
+    """Forward yield (%) on the swap start `eff` of the bond the swap ends with: the bond's cash yield on `day`
+    (settling the next business day), carried to `eff` at the overnight repo proxy of `day`. None when unknown."""
+    terms = bond_terms().get(ccy)
+    repo = repo_history().get(ccy)
+    if not terms or repo is None:
+        return None
+    t = pd.Timestamp(mat)
+    best = min(terms, key=lambda b: abs((pd.Timestamp(b[0]) - t).days))
+    if abs((pd.Timestamp(best[0]) - t).days) > MATCH_BOND_DAYS:
+        return None
+    maturity, coupon, freq, ids = best
+    yields = yield_histories()[ccy][0]
+    cols = [i for i in ids if i in yields.columns]
+    if not cols:
+        return None
+    near = yields.loc[(yields.index <= day) & (yields.index >= str(pd.Timestamp(day) - pd.Timedelta(days=5))[:10]), cols]
+    y = near.ffill().iloc[-1].mean() if len(near) else np.nan
+    r = repo[repo.index <= day]
+    if pd.isna(y) or not len(r):
+        return None
+    settle = add_business_days(date.fromisoformat(day), 1)
+    fwd, m = date.fromisoformat(eff), date.fromisoformat(maturity)
+    if fwd <= settle or fwd >= m:
+        return float(y)
+    rr = float(r.iloc[-1]) / 100 / 360
+    dirty = pricer(coupon, m, settle, freq)(y) + accrued(coupon, m, settle, freq)
+    dirty *= 1 + rr * (fwd - settle).days
+    for d in coupon_dates(m, settle, fwd, freq):
+        dirty -= coupon / freq * (1 + rr * (fwd - d).days)
+    return yield_from_price(dirty - accrued(coupon, m, fwd, freq), coupon, m, fwd, freq)
+
+
+def forward_spreads(ccy, df):
+    """Rate − bond forward yield (bp) of every market-rate invoice trade, NaN where unknown or off-market: more than
+    FWD_TOLERANCE from the median of the same contract and index over FWD_WINDOW days either side (a few large
+    trades print far off, e.g. at a fixed rate with the difference settled elsewhere)."""
+    inv = df[(df["type"] == "invoice") & (df["fc"] != "") & df["mkt"]]
+    out = pd.Series(np.nan, index=df.index)
+    if not len(inv):
+        return out
+    day = inv["ts"].dt.strftime("%Y-%m-%d")
+    fy = [forward_yield(ccy, d, e, m) for d, e, m in zip(day, inv["eff"], inv["mat"])]
+    fsp = pd.Series([np.nan if y is None else (r - y) * 100 for r, y in zip(inv["rate"], fy)], index=inv.index)
+    t = pd.to_datetime(day)
+    for _, g in inv.groupby(["idx", "fc"]):
+        v, tg = fsp[g.index], t[g.index]
+        for d in tg.unique():
+            near = v[(tg - d).abs() <= pd.Timedelta(days=FWD_WINDOW)].dropna()
+            if len(near):
+                ref = near.median()
+                today = v[tg == d]
+                out[today.index] = today.where((today - ref).abs() <= FWD_TOLERANCE)
+    return out
+
+
+def coupon_dates(maturity, after, upto, freq):
+    """Coupon dates in (after, upto]."""
+    out, k = [], 0
+    while (d := add_months(maturity, -(12 // freq) * k)) > after:
+        if d <= upto:
+            out.append(d)
+        k += 1
+    return out
+
+
 def clean_spreads(df, kind, tolerance):
     """Reported package spreads (bp) of one trade type, made comparable: a spread of the opposite sign to the
     reference (swap rate − bond yield) but its size is a convention difference and is flipped; one more than
@@ -684,6 +800,14 @@ def weighted(g, col, weight, floor):
     return (float(np.average(g[col], weights=w)) if w.sum() > 0 else float(g[col].mean())), len(g)
 
 
+def kept_notional(g, col, floor):
+    """Notional (mm) of the trades `weighted` keeps: the weight of a day in a multi-day VWAP."""
+    if len(g) >= 3:
+        dev = (g[col] - g[col].median()).abs()
+        g = g[dev <= max(floor, 8 * dev.median())]
+    return float(g["ntl"].clip(lower=0).sum())
+
+
 CLOSE_TRADES = 3   # a day's close: VWAP of its last few good trades
 
 
@@ -720,7 +844,8 @@ def trade_series(ccy, df):
     Closing values for the IVSP page, the notional-weighted average of the day's last CLOSE_TRADES good trades
     (outliers screened out as for the VWAPs): INVCLOSE swap rate; INVSPREADCLOSE invoice spread and FUTYCLOSE
     futures-implied yield (swap rate − spread, %) of the last trades reporting a spread that is the leg's own
-    (package quotes excluded)."""
+    (package quotes excluded). Daily VWAPs for the IVSP page: INVVWAP swap rate, INVFWDVWAP rate − bond forward
+    yield (every trade, see forward_spreads), INVSPREADVWAP reported invoice spread, FUTYVWAP futures-implied yield."""
     bonds = {}
     for market in {"USD": ["UST"], "EUR": ["DE", "FR", "IT"]}.get(ccy, []):
         path = DATA / "markets" / f"{market}.json"
@@ -728,6 +853,7 @@ def trade_series(ccy, df):
             for b in json.loads(path.read_text())["bonds"]:
                 bonds.setdefault(b["maturity"], (market, b["name"]))
     df = df.assign(day=df["ts"].dt.strftime("%Y-%m-%d"), dv=dv01(df))
+    df["fsp"] = forward_spreads(ccy, df)
     rows = []
     for (day, idx), g in df[df["mkt"]].groupby(["day", "idx"]):
         name = f"{ccy} {idx}"
@@ -779,7 +905,29 @@ def trade_series(ccy, df):
                 r = last_kept(x, "rate", 0.05)
                 if r is not None:
                     rows.append([day, f"INVCLOSE|{name} {c}", round(close_vwap(r, "rate"), 4), len(r)])
+            # Daily VWAPs for the IVSP page (outliers screened as above): INVVWAP swap rate; INVFWDVWAP rate −
+            # the forward yield of the bond the swap ends with (every trade, bp); INVSPREADVWAP the reported invoice
+            # spread and FUTYVWAP the futures-implied yield (rate − spread) of the trades reporting their own spread.
+            # …VWAPNTL: the notional (mm) behind each, for multi-day VWAPs on the page.
+            for c, x in inv.groupby("fc"):
+                v, n = weighted(x, "rate", "ntl", 0.05)
+                if v is not None:
+                    rows.append([day, f"INVVWAP|{name} {c}", round(v, 4), n])
+                    rows.append([day, f"INVVWAPNTL|{name} {c}", round(kept_notional(x, "rate", 0.05), 1), n])
+                f = x.dropna(subset=["fsp"])
+                v, n = weighted(f, "fsp", "ntl", 3) if len(f) else (None, 0)
+                if v is not None:
+                    rows.append([day, f"INVFWDVWAP|{name} {c}", round(v, 2), n])
+                    rows.append([day, f"INVFWDVWAPNTL|{name} {c}", round(kept_notional(f, "fsp", 3), 1), n])
             own = inv[inv["sp"].notna() & ~package_quotes(inv)]
+            for c, x in own.groupby("fc"):
+                v, n = weighted(x, "sp", "ntl", 3)
+                if v is not None:
+                    rows.append([day, f"INVSPREADVWAP|{name} {c}", round(v, 2), n])
+                    rows.append([day, f"INVSPREADVWAPNTL|{name} {c}", round(kept_notional(x, "sp", 3), 1), n])
+                    k = x.assign(fy=x["rate"] - x["sp"] / 100)
+                    v, n = weighted(k, "fy", "ntl", 0.03)
+                    rows.append([day, f"FUTYVWAP|{name} {c}", round(v, 4), n])
             for c, x in own.groupby("fc"):
                 r = last_kept(x, "sp", 3)
                 if r is not None:
@@ -823,14 +971,15 @@ def write_trade_json(out):
     counts = out.groupby("series")["date"].nunique()
     last = out.groupby("series")["date"].max()
     recent = (pd.Timestamp(out["date"].max()) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
-    keep = counts.index[((counts >= 5) | (counts.index.str.match(r"INV(SPREAD)?\|") & (last >= recent))) & ~counts.index.str.contains("CLOSE|", regex=False)]
+    page = counts.index.str.contains(r"(?:CLOSE|VWAP|VWAPNTL)\|")   # the IVSP page's series, in dtcc_close.json
+    keep = counts.index[((counts >= 5) | (counts.index.str.match(r"INV(SPREAD)?\|") & (last >= recent))) & ~page]
     wide = out[out["series"].isin(keep)].pivot_table(index="date", columns="series", values="value")
     write_json(DATA / "gp" / "dtcc_trades.json", {
         "dates": list(wide.index),
         "series": {k: [None if pd.isna(v) else float(v) for v in wide[k]] for k in sorted(wide.columns)},
     })
-    # Closing values of invoice series for the IVSP page, sparse: series -> [[date, value], ...].
-    close = out[out["series"].str.contains("CLOSE|", regex=False)].sort_values("date")
+    # Closing values and daily VWAPs of invoice series for the IVSP page, sparse: series -> [[date, value], ...].
+    close = out[out["series"].str.contains(r"(?:CLOSE|VWAP|VWAPNTL)\|")].sort_values("date")
     write_json(DATA / "gp" / "dtcc_close.json", {
         "series": {k: [[d, float(v)] for d, v in zip(x["date"], x["value"])] for k, x in close.groupby("series")},
     })
