@@ -180,7 +180,9 @@ function riskOf(pos, B, bk = bucketing("kr")) {
   const govt = {}, swap = {}, asw = {}, basis = {};
   const add = (store, key, ccy, t, dv) => {
     const row = (store[key] ??= { ccy, kr: bk.labels.map(() => 0) });
-    bk.weights(ccy, t).forEach((w, k) => { row.kr[k] += dv * w; });
+    // PC factors: ASW risk on the ASW curve's own PCA (aswPca), government and IRS risk on the rates PCA.
+    const P = bk.code === "pc" && store === asw ? aswPca(key) : null;
+    (P ? [0, 1, 2].map((k) => P.at(k, t)) : bk.weights(ccy, t)).forEach((w, k) => { row.kr[k] += dv * w; });
   };
   const bondRisk = (m, ccy, t, D) => {
     if (B.code === "SA") { add(swap, ASW_INDEX[m], ccy, t, -D); add(asw, m, ccy, t, -D); }   // yield = swap + ASW
@@ -536,12 +538,14 @@ function renderHedge(pos, B, risk, BK) {
 // Invoice spread: futures against a swap from delivery to the CTD's maturity, the same DV01; long = buy the futures,
 // pay fixed. "A–B": long B's invoice spread, short A's.
 const ASW_MARKET = { "$": "UST", "€": "DE" };
-const ASW_CURVES = { UST: ["UST", "SOFR", "UST − SOFR"], DE: ["DE", "EUR6M", "Bund − 6M Euribor"] };
+const ASW_CURVES = { UST: ["UST", "SOFR", "UST − SOFR"], DE: ["DE", "EUR6M", "Bund − 6M Euribor"],
+  FR: ["FR", "EUR6M", "OAT − 6M Euribor"], IT: ["IT", "EUR6M", "BTP − 6M Euribor"] };
 const aswHedge = { ccy: null, k: Number(stored("blotAswK", "3", ["1", "2", "3"])),
   picks: (() => { try { return JSON.parse(localStorage.getItem("blotAswPicks2")) ?? {}; } catch { return {}; } })() };
 const keepPicks = () => { try { localStorage.setItem("blotAswPicks2", JSON.stringify(aswHedge.picks)); } catch { /* storage unavailable */ } };
 const ASW_PCAS = {};   // market|window -> PCA of the ASW curve, null while loading, false if unavailable
 function aswPca(mkt) {
+  if (!ASW_CURVES[mkt]) return null;
   const key = `${mkt}|${pcWin}`;
   if (ASW_PCAS[key] === undefined) {
     ASW_PCAS[key] = null;
@@ -724,7 +728,7 @@ function renderAswHedge(pos, B) {
 // One table, maturities down the side: a column per curve, grouped into government yield, swap and ASW, then
 // per currency the sum across every curve (all of them +1bp at that maturity).
 function curveTable(groups, B, BK) {
-  const cols = groups.flatMap((g) => g.keys.map((k, j) => ({ group: g.label, groupImplied: g.implied, groupNote: g.groupNote, first: j === 0, label: g.name(k), colNote: g.note?.(k), ccy: g.ccy(k),
+  const cols = groups.flatMap((g) => g.keys.map((k, j) => ({ aswKey: g.id === "asw" ? k : null, group: g.label, groupImplied: g.implied, groupNote: g.groupNote, first: j === 0, label: g.name(k), colNote: g.note?.(k), ccy: g.ccy(k),
     rate: g.id !== "asw", implied: g.implied && !(g.live?.(k)), kr: g.store[k]?.kr ?? BK.labels.map(() => 0) })));
   const ccys = [...new Set(cols.map((c) => c.ccy))];
   const all = ccys.map((c, j) => ({ group: "Total", groupNote: 3, first: j === 0, label: "Rates", ccy: c, total: true,
@@ -754,8 +758,10 @@ function curveTable(groups, B, BK) {
         // (ASW curves do not move with the government factors' vol).
         ? el("tr", { style: { borderTop: "1px solid #3a3a3a" } }, el("td", { class: "l", title: "One standard deviation of the 1-day P&L from the three factors" }, el("b", {}, "1-day 1σ")),
           shown.map((c) => {
-            if (c.implied || !(c.rate || c.total)) return el("td", { class: "muted", style: sep(c) }, "–");
-            const v = Math.sqrt(c.kr.reduce((a, x, k) => a + (x * BK.volDay(c.ccy)[k]) ** 2, 0));
+            const aP = c.aswKey ? aswPca(c.aswKey) : null;      // ASW columns: the ASW curve's factor vols
+            if (c.implied || !(c.rate || c.total || aP)) return el("td", { class: "muted", style: sep(c) }, "–");
+            const vols = aP ? aP.volDay : BK.volDay(c.ccy);
+            const v = Math.sqrt(c.kr.reduce((a, x, k) => a + (x * vols[k]) ** 2, 0));
             return el("td", { style: sep(c) }, v < 0.5 ? "·" : el("b", {}, fmt.ccy(c.ccy, v)));
           }))
         : el("tr", { style: { borderTop: "1px solid #3a3a3a" } }, el("td", { class: "l" }, el("b", {}, "Total")),
@@ -769,8 +775,9 @@ function curveTable(groups, B, BK) {
     ...(BK.code === "pc" ? [`PC factors: ΔV for +1 unit of each principal component, one unit moving the tenor that moves most by 1bp. A position at maturity t `
       + `has exposure DV01 × loading(t) to each factor. ${pcSrc === "irs" ? "IRS" : "Bond"} curves, ${WINDOWS.find((w) => w.code === pcWin)?.label} window: `
       + ["$", "€", "£"].map((c) => `${c} on the ${pcLabel(pcMarket(c))} PCA (daily vol ${pcaOf(c).volDay.map((v) => v.toFixed(1)).join(" / ")}bp)`).join(", ")
-      + (pcSrc === "irs" ? "; bonds and ASW are moved by the same swap-curve shapes. " : (" (no gilt curve here); swaps and ASW are moved by the same government-curve shapes. "))
-      + "1-day 1σ: √Σ (exposure × the factor's daily vol)², the factors being uncorrelated."] : []),
+      + (pcSrc === "irs" ? "; bonds are moved by the same swap-curve shapes. " : (" (no gilt curve here); swaps are moved by the same government-curve shapes. "))
+      + "ASW columns are on the ASW curve's own PCA (government − swap curve at each tenor, daily: UST − SOFR, Bund, OAT and BTP − 6M Euribor, same window), as in the ASW hedge below. "
+      + "1-day 1σ: √Σ (exposure × the factor's daily vol)², the factors being uncorrelated; ASW columns with the ASW factors' vols."] : []),
     ...(BK.code === "ctd" ? ["CTD anchors: each position's risk is split between the two futures CTDs either side of its maturity (all to the nearest "
       + "beyond the ends), so each row is the risk that contract hedges. USD and GBP use the Treasury contracts' CTDs (TU, FV, TY, UXY, US, WN), "
       + "EUR the German ones (DU, OE, RX, UB). Hover a row for the CTDs and their maturities."] : []),
