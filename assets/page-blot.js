@@ -32,11 +32,11 @@ document.addEventListener("keydown", (e) => {
   if (e.shiftKey) redo(); else undo();
 });
 
-// Risk basis: two independent curves per currency; the third is implied (ASW ≈ govt yield − swap rate).
+// Risk basis: two independent curves per currency; the third is implied (ASW ≈ swap rate − govt yield).
 const BASES = [
-  { code: "GA", label: "Govt + ASW", implied: "swap", note: "IRS rates are implied: govt yield − ASW" },
-  { code: "SA", label: "IRS + ASW", implied: "govt", note: "government yields are implied: IRS rate + ASW" },
-  { code: "GS", label: "Govt + IRS", implied: "asw", note: "ASW is implied: govt yield − IRS rate" },
+  { code: "GA", label: "Govt + ASW", implied: "swap", note: "IRS rates are implied: govt yield + ASW" },
+  { code: "SA", label: "IRS + ASW", implied: "govt", note: "government yields are implied: IRS rate − ASW" },
+  { code: "GS", label: "Govt + IRS", implied: "asw", note: "ASW is implied: IRS rate − govt yield" },
 ];
 // Government curve a swap index is expressed against in the Govt + ASW basis (no gilts on the site: SONIA stays on its own curve).
 const SWAP_GOVT = { "USD SOFR": "UST", "EUR €STR": "DE", "EUR 6M": "DE", "GBP SONIA": null };
@@ -185,12 +185,12 @@ function riskOf(pos, B, bk = bucketing("kr")) {
     (P ? [0, 1, 2].map((k) => P.at(k, t)) : bk.weights(ccy, t)).forEach((w, k) => { row.kr[k] += dv * w; });
   };
   const bondRisk = (m, ccy, t, D) => {
-    if (B.code === "SA") { add(swap, ASW_INDEX[m], ccy, t, -D); add(asw, m, ccy, t, -D); }   // yield = swap + ASW
+    if (B.code === "SA") { add(swap, ASW_INDEX[m], ccy, t, -D); add(asw, m, ccy, t, D); }    // yield = swap − ASW
     else add(govt, m, ccy, t, -D);
   };
   const swapRisk = (ix, ccy, t, D) => {
     const g = SWAP_GOVT[ix];
-    if (B.code === "GA" && g) { add(govt, g, ccy, t, -D); add(asw, g, ccy, t, D); }           // swap = govt − ASW
+    if (B.code === "GA" && g) { add(govt, g, ccy, t, -D); add(asw, g, ccy, t, -D); }          // swap = govt + ASW
     else add(swap, ix, ccy, t, -D);
   };
   for (const { leg, now } of pos) {
@@ -531,15 +531,15 @@ function renderHedge(pos, B, risk, BK) {
 // ---------------------------------------------------------------- ASW hedge with invoice spreads
 
 // The portfolio's ASW risk hedged with invoice spreads on the principal components of the ASW curve. The ASW curve
-// is the government curve − the swap curve at each key tenor, daily (UST − SOFR; Bund − 6M Euribor), from the PCA
+// is the swap curve − the government curve at each key tenor, daily (SOFR − UST; 6M Euribor − Bund), from the PCA
 // page's files; its daily changes give PC1–3 (level, slope, curvature) over the PCA window. A position's ASW risk by
 // key rate maps onto the factors, and the outright invoice spreads picked are sized for the smallest sum of the
 // absolute 1-day vols of the factors hedged: exact once there are as many picks as factors.
 // Invoice spread: futures against a swap from delivery to the CTD's maturity, the same DV01; long = buy the futures,
 // pay fixed.
 const ASW_MARKET = { "$": "UST", "€": "DE" };
-const ASW_CURVES = { UST: ["UST", "SOFR", "UST − SOFR"], DE: ["DE", "EUR6M", "Bund − 6M Euribor"],
-  FR: ["FR", "EUR6M", "OAT − 6M Euribor"], IT: ["IT", "EUR6M", "BTP − 6M Euribor"] };
+const ASW_CURVES = { UST: ["UST", "SOFR", "SOFR − UST"], DE: ["DE", "EUR6M", "6M Euribor − Bund"],
+  FR: ["FR", "EUR6M", "6M Euribor − OAT"], IT: ["IT", "EUR6M", "6M Euribor − BTP"] };
 const aswHedge = { ccy: null, k: Number(stored("blotAswK", "3", ["1", "2", "3"])),
   picks: (() => { try { return JSON.parse(localStorage.getItem("blotAswPicks2")) ?? {}; } catch { return {}; } })() };
 const keepPicks = () => { try { localStorage.setItem("blotAswPicks2", JSON.stringify(aswHedge.picks)); } catch { /* storage unavailable */ } };
@@ -555,7 +555,7 @@ function aswPca(mkt) {
       const dates = G.dates.filter((d) => at.has(d));
       const gi = new Map(G.dates.map((d, i) => [d, i]));
       ASW_PCAS[key] = pca({ market: `${mkt} ASW`, kind: "asw", tenors: G.tenors, clip: W.clip ?? 5, dates,
-        yields: dates.map((d) => G.yields[gi.get(d)].map((y, j) => y - at.get(d)[j])) }, pcWin);
+        yields: dates.map((d) => G.yields[gi.get(d)].map((y, j) => at.get(d)[j] - y)) }, pcWin);   // ASW = swap − govt
       render();
     }).catch((e) => { console.warn("ASW PCA unavailable", e); ASW_PCAS[key] = false; render(); });
   }
@@ -767,7 +767,7 @@ function curveTable(groups, B, BK) {
           shown.map((c) => cell(c.kr.reduce((a, b) => a + b, 0), c, true))))));
   const notes = [
     "Euribor: 6M Euribor IRS, projected on the 6M Euribor curve and discounted on €STR. SOFR, €STR and SONIA are overnight-index swaps.",
-    "ASW: bond yield − IRS rate at the same maturity; UST against SOFR, Bund, OAT and BTP against 6M Euribor.",
+    "ASW: IRS rate − bond yield at the same maturity (+1bp = swaps up or bonds richer); UST against SOFR, Bund, OAT and BTP against 6M Euribor. Bond ASW levels shown elsewhere on the site are quoted the other way (yield − IRS, positive = cheap).",
     "Total: every government and IRS curve +1bp at that maturity together, spreads unchanged, summed per currency. The same in every risk basis.",
     `Grey: implied in the ${B.label} basis (${B.note}), so it carries no risk of its own.`
       + (B.code === "GA" ? " SONIA has no government curve here and keeps its IRS risk." : ""),
@@ -775,7 +775,7 @@ function curveTable(groups, B, BK) {
       + `has exposure DV01 × loading(t) to each factor. ${pcSrc === "irs" ? "IRS" : "Bond"} curves, ${WINDOWS.find((w) => w.code === pcWin)?.label} window: `
       + ["$", "€", "£"].map((c) => `${c} on the ${pcLabel(pcMarket(c))} PCA (daily vol ${pcaOf(c).volDay.map((v) => v.toFixed(1)).join(" / ")}bp)`).join(", ")
       + (pcSrc === "irs" ? "; bonds are moved by the same swap-curve shapes. " : (" (no gilt curve here); swaps are moved by the same government-curve shapes. "))
-      + "ASW columns are on the ASW curve's own PCA (government − swap curve at each tenor, daily: UST − SOFR, Bund, OAT and BTP − 6M Euribor, same window), as in the ASW hedge below. "
+      + "ASW columns are on the ASW curve's own PCA (swap − government curve at each tenor, daily: SOFR − UST, 6M Euribor − Bund, OAT and BTP, same window), as in the ASW hedge below. "
       + "1-day 1σ: √Σ (exposure × the factor's daily vol)², the factors being uncorrelated; ASW columns with the ASW factors' vols."] : []),
     ...(BK.code === "ctd" ? ["CTD anchors: each position's risk is split between the two futures CTDs either side of its maturity (all to the nearest "
       + "beyond the ends), so each row is the risk that contract hedges. USD and GBP use the Treasury contracts' CTDs (TU, FV, TY, UXY, US, WN), "
@@ -829,8 +829,8 @@ function methodNote() {
       + "the third is implied and carries no risk of its own. Every position is split into a bond yield (bonds, a future's CTD, the bond in an ASW "
       + "package) and a swap rate (IRS, the swap in an ASW package) and mapped the same way, so a bond plus a separate swap shows the same risk as the "
       + "equivalent ASW package."),
-    el("li", {}, "Govt + ASW: an IRS rate = the government yield (UST for USD, Bund for EUR) − that market's ASW; SONIA has no government curve "
-      + "here and keeps its IRS risk. IRS + ASW: a bond yield = the IRS rate of its ASW index (SOFR for UST, 6M Euribor for EUR) + its ASW. "
+    el("li", {}, "Govt + ASW: an IRS rate = the government yield (UST for USD, Bund for EUR) + that market's ASW; SONIA has no government curve "
+      + "here and keeps its IRS risk. IRS + ASW: a bond yield = the IRS rate of its ASW index (SOFR for UST, 6M Euribor for EUR) − its ASW. "
       + "Govt + IRS: bond yields on the government curve, IRS on the IRS curve. €STR IRS use the 6M Euribor ASW (the €STR/6M basis is ignored)."),
     el("li", {}, "Rates +1bp: government and IRS curves up together with spreads unchanged. It is the same whichever basis is chosen. "
       + "Futures: the CTD's yield (futures DV01 = CTD DV01 / CF) plus the gross basis: futures = (CTD price − gross basis) / CF, so +1 tick of basis "
