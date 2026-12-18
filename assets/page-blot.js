@@ -533,10 +533,10 @@ function renderHedge(pos, B, risk, BK) {
 // The portfolio's ASW risk hedged with invoice spreads on the principal components of the ASW curve. The ASW curve
 // is the government curve − the swap curve at each key tenor, daily (UST − SOFR; Bund − 6M Euribor), from the PCA
 // page's files; its daily changes give PC1–3 (level, slope, curvature) over the PCA window. A position's ASW risk by
-// key rate maps onto the factors, and the invoice spreads picked are sized for the smallest 1-day variance of the
-// factors hedged (each weighted by its daily vol): exact once there are as many picks as factors.
+// key rate maps onto the factors, and the outright invoice spreads picked are sized for the smallest sum of the
+// absolute 1-day vols of the factors hedged: exact once there are as many picks as factors.
 // Invoice spread: futures against a swap from delivery to the CTD's maturity, the same DV01; long = buy the futures,
-// pay fixed. "A–B": long B's invoice spread, short A's.
+// pay fixed.
 const ASW_MARKET = { "$": "UST", "€": "DE" };
 const ASW_CURVES = { UST: ["UST", "SOFR", "UST − SOFR"], DE: ["DE", "EUR6M", "Bund − 6M Euribor"],
   FR: ["FR", "EUR6M", "OAT − 6M Euribor"], IT: ["IT", "EUR6M", "BTP − 6M Euribor"] };
@@ -576,24 +576,22 @@ function invoiceLegs(struct, units, ix) {
 // Contracts of a currency in CTD maturity order; outrights and every spread between two of them.
 function aswStructures(ccy) {
   const cs = (HEDGE_FUTS[ccy] ?? []).filter((c) => U.futs[c] && U.contracts[c]?.delivery).sort((a, b) => U.futs[a].t - U.futs[b].t);
-  const out = cs.map((c) => ({ code: c, label: c, legs: [{ code: c, w: 1 }] }));
-  cs.forEach((a, i) => cs.slice(i + 1).forEach((b) => out.push({ code: `${a}-${b}`, label: `${a}–${b}`, legs: [{ code: a, w: -1 }, { code: b, w: 1 }] })));
-  return { cs, structs: out };
+  // Outright invoice spreads only (one contract each); the hedge mixes them to offset the PCs.
+  return { cs, structs: cs.map((c) => ({ code: c, label: c, legs: [{ code: c, w: 1 }] })) };
 }
 
-// Default hedge: the spread one contract wider either side of the contracts held as futures (TY and UXY held:
-// FV–US); at the ends of the curve, the nearest contracts not held.
+// Default hedge: the outright invoice spreads one contract wider either side of the contracts held as futures
+// (TY and UXY held: FV and US); at the ends of the curve, the nearest contracts not held.
 function defaultPicks(cs, pos) {
   const held = cs.map((c, i) => (pos.some((p) => p.leg.type === "fut" && !p.leg.off && p.leg.id === c) ? i : -1)).filter((i) => i >= 0);
-  if (!held.length) return cs.length > 2 ? [`${cs[1]}-${cs[cs.length - 2]}`] : [];
+  if (!held.length) return cs.length > 2 ? [cs[1], cs[cs.length - 2]] : [];
   const free = cs.map((_, i) => i).filter((i) => !held.includes(i));
   const lo = Math.min(...held), hi = Math.max(...held);
   let a = free.filter((i) => i < lo).at(-1), b = free.find((i) => i > hi);
   if (a == null) a = free.filter((i) => i !== b).sort((x, y) => Math.abs(x - lo) - Math.abs(y - lo))[0];
   if (b == null) b = free.filter((i) => i !== a).sort((x, y) => Math.abs(x - hi) - Math.abs(y - hi))[0];
   if (a == null || b == null) return [];
-  const [x, y] = [a, b].sort((p, q) => p - q);
-  return [`${cs[x]}-${cs[y]}`];
+  return [a, b].sort((p, q) => p - q).map((i) => cs[i]);
 }
 
 
@@ -610,7 +608,9 @@ function renderAswHedge(pos, B) {
   const zero = () => KR.map(() => 0);
   const R = risk.asw[mkt]?.kr ?? zero();
   const { cs, structs } = aswStructures(ccy);
-  const picked = new Set(aswHedge.picks[ccy] ?? defaultPicks(cs, pos));
+  // Saved picks from when spreads were offered (e.g. "FV-US") are dropped; none left → the default.
+  const saved = aswHedge.picks[ccy]?.filter((c) => structs.some((s) => s.code === c));
+  const picked = new Set(saved && (saved.length || !aswHedge.picks[ccy].length) ? saved : defaultPicks(cs, pos));
   const togglePick = (code) => { picked.has(code) ? picked.delete(code) : picked.add(code); aswHedge.picks[ccy] = [...picked]; keepPicks(); render(); };
 
   const P = aswPca(mkt);
@@ -666,7 +666,7 @@ function renderAswHedge(pos, B) {
   const chips = (filter, title) => el("div", { class: "row", style: { gap: "4px", flexWrap: "wrap" } },
     el("span", { class: "muted small", style: { minWidth: "5em" } }, title),
     ...structs.filter(filter).map((s) => el("button", { class: picked.has(s.code) ? "btn on" : "btn", "aria-pressed": String(picked.has(s.code)),
-      title: s.legs.length === 1 ? `${s.code} invoice spread (level and slope)` : `${s.label}: long ${s.legs[1].code} invoice, short ${s.legs[0].code} (slope only)`,
+      title: `${s.code} invoice spread: futures against a swap from delivery to the CTD's maturity`,
       onclick: () => togglePick(s.code) }, s.label)));
   const controls = el("div", { class: "stack", style: { gap: "4px", marginBottom: "8px" } },
     el("div", { class: "row", style: { gap: "12px", flexWrap: "wrap" } },
@@ -676,9 +676,8 @@ function renderAswHedge(pos, B) {
         segmented([{ code: "1", label: "PC1" }, { code: "2", label: "PC1–2" }, { code: "3", label: "PC1–3" }], String(K), (v) => { aswHedge.k = +v; keep("blotAswK", v); render(); })),
       el("span", { class: "row", style: { gap: "4px" } }, el("span", { class: "muted small" }, "PCA window"),
         segmented(WINDOWS.map((w) => ({ code: w.code, label: w.label })), pcWin, (v) => { pcWin = v; setPcaWindow(v); render(); })),
-      el("button", { class: "btn", title: "Back to the default: the spread one contract wider either side of the contracts held", onclick: () => { delete aswHedge.picks[ccy]; keepPicks(); render(); } }, "Reset")),
-    chips((s) => s.legs.length === 2, "Spreads"),
-    chips((s) => s.legs.length === 1, "Outrights"));
+      el("button", { class: "btn", title: "Back to the default: the invoice spreads one contract wider either side of the contracts held", onclick: () => { delete aswHedge.picks[ccy]; keepPicks(); render(); } }, "Reset")),
+    chips(() => true, "Invoice spreads"));
 
   const legText = (c) => c.legs.map(({ code, w }) => `${w * c.n > 0 ? "buy" : "sell"} ${code} · ${w * c.n > 0 ? "pay" : "rec."}`).join(", ");
   const yrs = (code) => U.futs[code].t.toFixed(1);
