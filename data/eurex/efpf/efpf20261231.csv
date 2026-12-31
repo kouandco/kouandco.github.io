@@ -1,0 +1,2 @@
+HEAD;tranIdNo;prodId;year;month;futPrc;futSiz;trdTyp;date;time;curr;bondId;nomVal;cashPrc
+TAIL;No of trades processed = 0
